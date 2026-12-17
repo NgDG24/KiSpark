@@ -1,0 +1,794 @@
+"""Streaming AI backends for KiCad Forge: OpenCode CLI, Antigravity CLI, and Direct API.
+
+Every backend yields uniform event dicts:
+  {"type": "status" | "thinking" | "tool_call" | "tool_result" | "text" | "session" | "error" | "done", ...}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import requests
+import kicad_tools as kt
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path.home() / ".kicad-forge"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def find_bin(name: str) -> str | None:
+    home = Path.home()
+    candidates: list[Path] = []
+    if sys.platform.startswith("win"):
+        if name == "opencode":
+            candidates.append(home / "AppData" / "Roaming" / "npm" / "node_modules" / "opencode-ai" / "bin" / "opencode.exe")
+        candidates.extend([
+            home / "AppData" / "Local" / name / "bin" / f"{name}.exe",
+            home / "AppData" / "Roaming" / "npm" / f"{name}.cmd",
+            home / ".local" / "bin" / f"{name}.exe",
+        ])
+    else:
+        candidates.extend([
+            home / ".local" / "bin" / name,
+            Path("/opt/homebrew/bin") / name,
+            Path("/usr/local/bin") / name,
+        ])
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    found = shutil.which(name)
+    if found and sys.platform.startswith("win") and found.lower().endswith(".ps1"):
+        cmd_alt = Path(found).with_suffix(".cmd")
+        if cmd_alt.is_file():
+            return str(cmd_alt)
+    return found
+
+
+def venv_python() -> str:
+    if sys.platform.startswith("win"):
+        cand = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+    else:
+        cand = BASE_DIR / ".venv" / "bin" / "python"
+    return str(cand) if cand.is_file() else sys.executable
+
+
+def _opencode_env() -> dict[str, str]:
+    """Isolated XDG_DATA_HOME for OpenCode so a broken global opencode.db never blocks KiCad Forge."""
+    env = os.environ.copy()
+    oc_data = DATA_DIR / "opencode_data"
+    oc_app = oc_data / "opencode"
+    oc_app.mkdir(parents=True, exist_ok=True)
+
+    # Sync user's existing OpenCode auth credentials if available
+    user_auth = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    local_auth = oc_app / "auth.json"
+    if user_auth.is_file():
+        if not local_auth.is_file() or user_auth.stat().st_mtime > local_auth.stat().st_mtime:
+            try:
+                shutil.copy2(user_auth, local_auth)
+            except Exception:
+                pass
+
+    oc_cfg = DATA_DIR / "opencode_cfg"
+    (oc_cfg / "opencode").mkdir(parents=True, exist_ok=True)
+    env["XDG_DATA_HOME"] = str(oc_data)
+    env["XDG_CONFIG_HOME"] = str(oc_cfg)
+    mcp_cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "kicad-forge": {
+                "type": "local",
+                "command": [venv_python(), str(BASE_DIR / "mcp_server.py")],
+                "enabled": True,
+            }
+        },
+    }
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(mcp_cfg)
+    return env
+
+
+def discover_opencode_models() -> list[dict[str, str]]:
+    oc_bin = find_bin("opencode")
+    if not oc_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [oc_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=_opencode_env(),
+            stdin=subprocess.DEVNULL,
+        )
+        models = []
+        for line in (proc.stdout or "").splitlines():
+            m = line.strip()
+            if m and "/" in m and not m.startswith("Error"):
+                models.append({"id": m, "label": m})
+        return models
+    except Exception:
+        return []
+
+
+def discover_agy_models() -> list[dict[str, str]]:
+    agy_bin = find_bin("agy")
+    if not agy_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [agy_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+        models = []
+        for line in (proc.stdout or "").splitlines():
+            parts = line.strip().split("\t")
+            if len(parts) >= 2 and parts[0]:
+                models.append({"id": parts[0].strip(), "label": parts[1].strip()})
+        return models
+    except Exception:
+        return []
+
+
+def discover_openai_models(base_url: str, api_key: str) -> list[dict[str, str]]:
+    """Fetch live model list from any OpenAI-compatible /v1/models endpoint (Nebius, OpenRouter, etc.)."""
+    url = (base_url or "").rstrip("/")
+    key = (api_key or "").strip()
+    if not url or not key:
+        return []
+    try:
+        resp = requests.get(
+            f"{url}/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            return []
+        data = resp.json().get("data") or []
+        ids = sorted({str(m.get("id") or "").strip() for m in data if isinstance(m, dict) and m.get("id")})
+        return [{"id": mid, "label": mid} for mid in ids]
+    except Exception:
+        return []
+
+
+def build_system_prompt(context: dict[str, Any]) -> str:
+    proj = context.get("project_dir") or "(no project open)"
+    pcb = context.get("pcb_path") or "(none)"
+    sch = context.get("sch_path") or "(none)"
+    return (
+        "You are KiCad Forge, a careful, datasheet-driven hardware engineering assistant for KiCad 10.\n"
+        f"Active project_dir: {proj}\n"
+        f"Active schematic: {sch}\n"
+        f"Active PCB: {pcb}\n\n"
+        "MANDATORY RULES:\n"
+        "1. Save quota: ALWAYS use the `kicad-forge` MCP tools (`get_schematic_summary`, `get_board_summary`, "
+        "`extract_datasheet`, `search_kicad_libraries`, `run_erc`, `run_drc`) instead of reading raw .kicad_pcb/.kicad_sch files.\n"
+        "2. Safety first: Call `create_checkpoint` before modifying schematic/PCB files.\n"
+        "3. Datasheet compliance: Whenever designing or checking a circuit around an IC, check `get_datasheet_specs` "
+        "or extract from attached PDFs (`extract_datasheet`) and verify pinout, voltage rails, decoupling caps, and boot/strap pins.\n"
+        "4. Show progress clearly: Call `highlight_items` when working on specific PCB components, explain each step briefly, "
+        "and run `run_erc` / `run_drc` after edits.\n"
+        "5. Never fabricate pin numbers or electrical specs — if a datasheet is missing, ask the user to attach it or confirm."
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. OpenCode CLI Runner
+# ---------------------------------------------------------------------------
+
+async def stream_opencode(
+    prompt: str,
+    model: str,
+    context: dict[str, Any],
+    session_id: str | None,
+    active_procs: dict[str, asyncio.subprocess.Process],
+    run_id: str,
+) -> AsyncIterator[dict[str, Any]]:
+    oc_bin = find_bin("opencode")
+    if not oc_bin:
+        yield {"type": "error", "text": "OpenCode CLI (`opencode`) not found."}
+        return
+
+    full_prompt = f"{build_system_prompt(context)}\n\nUser request:\n{prompt}" if not session_id else prompt
+    cmd = [oc_bin, "run", "--pure", "--format", "json"]
+    if model:
+        cmd.extend(["--model", model])
+    if session_id:
+        cmd.extend(["--session", session_id])
+    cwd = context.get("project_dir") or str(BASE_DIR)
+    if os.path.isdir(cwd):
+        cmd.extend(["--dir", cwd])
+    cmd.append(full_prompt)
+
+    yield {"type": "status", "text": f"Starting OpenCode ({model or 'default'})..."}
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_opencode_env(),
+    )
+    active_procs[run_id] = proc
+    stderr_lines: list[str] = []
+
+    async def _drain_stderr():
+        assert proc.stderr is not None
+        while True:
+            raw = await proc.stderr.readline()
+            if not raw:
+                break
+            stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+
+    err_task = asyncio.create_task(_drain_stderr())
+    got_text = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                yield {"type": "text", "text": line + "\n"}
+                got_text = True
+                continue
+
+            if ev.get("sessionID"):
+                yield {"type": "session", "id": ev["sessionID"]}
+
+            etype = ev.get("type", "")
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+
+            if etype == "text":
+                txt = part.get("text") or ev.get("text") or ""
+                if txt:
+                    got_text = True
+                    yield {"type": "text", "text": txt}
+            elif etype in ("reasoning", "thinking"):
+                txt = part.get("text") or ev.get("text") or ""
+                if txt:
+                    yield {"type": "thinking", "text": txt}
+            elif etype == "tool_use":
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                tname = part.get("tool") or part.get("name") or "tool"
+                tinput = state.get("input") or part.get("input") or {}
+                yield {"type": "tool_call", "name": tname, "args": tinput}
+                if state.get("status") in ("completed", "error"):
+                    out = state.get("output") or state.get("error") or ""
+                    yield {"type": "tool_result", "name": tname, "output": str(out)[:2000]}
+            elif etype == "step_start":
+                yield {"type": "status", "text": "OpenCode thinking..."}
+            elif etype == "error":
+                err_msg = ev.get("error") or part.get("text") or str(ev)
+                yield {"type": "error", "text": str(err_msg)}
+
+        rc = await proc.wait()
+        await err_task
+        if rc != 0 and not got_text:
+            detail = "\n".join(stderr_lines[-8:]) or f"OpenCode exited with code {rc}"
+            yield {"type": "error", "text": detail}
+    finally:
+        active_procs.pop(run_id, None)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        yield {"type": "done"}
+
+
+# ---------------------------------------------------------------------------
+# 2. Antigravity CLI (`agy`) Runner
+# ---------------------------------------------------------------------------
+
+async def stream_agy(
+    prompt: str,
+    model: str,
+    context: dict[str, Any],
+    session_id: str | None,
+    active_procs: dict[str, asyncio.subprocess.Process],
+    run_id: str,
+) -> AsyncIterator[dict[str, Any]]:
+    agy_bin = find_bin("agy")
+    if not agy_bin:
+        yield {"type": "error", "text": "Antigravity CLI (`agy`) not found."}
+        return
+
+    full_prompt = f"{build_system_prompt(context)}\n\nUser request:\n{prompt}" if not session_id else prompt
+    agy_settings = json.dumps({
+        "mcpServers": {
+            "kicad-forge": {
+                "command": venv_python(),
+                "args": [str(BASE_DIR / "mcp_server.py")],
+            }
+        }
+    })
+
+    cmd = [agy_bin, "--output-format", "stream-json", "--mode", "auto", "--settings", agy_settings]
+    if model:
+        cmd.extend(["--model", model])
+    if session_id:
+        cmd.extend(["--conversation", session_id])
+    cmd.extend(["-p", full_prompt])
+
+    cwd = context.get("project_dir") or str(BASE_DIR)
+    if not os.path.isdir(cwd):
+        cwd = str(BASE_DIR)
+
+    yield {"type": "status", "text": f"Starting Antigravity ({model or 'default'})..."}
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    active_procs[run_id] = proc
+    stderr_lines: list[str] = []
+
+    async def _drain_stderr():
+        assert proc.stderr is not None
+        while True:
+            raw = await proc.stderr.readline()
+            if not raw:
+                break
+            stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+
+    err_task = asyncio.create_task(_drain_stderr())
+    got_text = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            cid = ev.get("conversation_id") or (ev.get("result") or {}).get("conversation_id") if isinstance(ev.get("result"), dict) else ev.get("conversation_id")
+            if cid:
+                yield {"type": "session", "id": cid}
+
+            etype = ev.get("type", "")
+            if etype in ("assistant", "message", "delta", "content"):
+                txt = ev.get("text") or ev.get("delta") or ev.get("content") or ""
+                if isinstance(txt, list):
+                    txt = "".join(p.get("text", "") for p in txt if isinstance(p, dict))
+                if txt:
+                    got_text = True
+                    yield {"type": "text", "text": str(txt)}
+            elif etype in ("thinking", "thought"):
+                txt = ev.get("text") or ev.get("thinking") or ""
+                if txt:
+                    yield {"type": "thinking", "text": str(txt)}
+            elif etype in ("tool_use", "tool_call"):
+                yield {"type": "tool_call", "name": ev.get("name") or ev.get("tool") or "tool", "args": ev.get("input") or ev.get("args") or {}}
+            elif etype == "tool_result":
+                yield {"type": "tool_result", "name": ev.get("name") or "tool", "output": str(ev.get("output") or ev.get("content") or "")[:2000]}
+            elif etype == "result":
+                res = ev.get("result")
+                if isinstance(res, str) and res and not got_text:
+                    got_text = True
+                    yield {"type": "text", "text": res}
+                elif isinstance(res, dict):
+                    txt = res.get("text") or res.get("output") or ""
+                    if txt and not got_text:
+                        got_text = True
+                        yield {"type": "text", "text": str(txt)}
+            elif etype == "error":
+                yield {"type": "error", "text": str(ev.get("error") or ev.get("message") or ev)}
+
+        rc = await proc.wait()
+        await err_task
+        if rc != 0 and not got_text:
+            detail = "\n".join(stderr_lines[-8:]) or f"agy exited with code {rc}"
+            yield {"type": "error", "text": detail}
+    finally:
+        active_procs.pop(run_id, None)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        yield {"type": "done"}
+
+
+# ---------------------------------------------------------------------------
+# 3. Direct OpenAI-Compatible API Runner (with native KiCad tool calling)
+# ---------------------------------------------------------------------------
+
+DIRECT_TOOLS_SCHEMA = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_board_summary",
+            "description": "Read live PCB state (footprints, coordinates, tracks, vias, nets) from KiCad 10 IPC.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_schematic_summary",
+            "description": "Return compact summary of symbols, values, footprints, and labels in a .kicad_sch file.",
+            "parameters": {"type": "object", "properties": {"sch_path": {"type": "string"}}, "required": ["sch_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_datasheet",
+            "description": "Extract text from a PDF datasheet (cached locally).",
+            "parameters": {
+                "type": "object",
+                "properties": {"pdf_path": {"type": "string"}, "query": {"type": "string"}},
+                "required": ["pdf_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_datasheet_specs",
+            "description": "Get saved datasheet constraints for the project.",
+            "parameters": {"type": "object", "properties": {"project_dir": {"type": "string"}}, "required": ["project_dir"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_datasheet_spec",
+            "description": "Save extracted datasheet constraints (pinout, rails, decoupling_caps, notes) for review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "part_name": {"type": "string"},
+                    "spec": {"type": "object"},
+                },
+                "required": ["project_dir", "part_name", "spec"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_checkpoint",
+            "description": "Create backup checkpoint of schematic & PCB files before editing.",
+            "parameters": {
+                "type": "object",
+                "properties": {"project_dir": {"type": "string"}, "label": {"type": "string"}},
+                "required": ["project_dir"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_symbol_property",
+            "description": "Safely update a symbol property in .kicad_sch with auto-checkpoint.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "reference": {"type": "string"},
+                    "property_name": {"type": "string"},
+                    "new_value": {"type": "string"},
+                },
+                "required": ["sch_path", "reference", "property_name", "new_value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_footprints",
+            "description": "Move/rotate footprints live in KiCad PCB Editor RAM.",
+            "parameters": {
+                "type": "object",
+                "properties": {"moves": {"type": "array", "items": {"type": "object"}}},
+                "required": ["moves"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "highlight_items",
+            "description": "Highlight footprints live in KiCad PCB Editor.",
+            "parameters": {
+                "type": "object",
+                "properties": {"refs": {"type": "array", "items": {"type": "string"}}},
+                "required": ["refs"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_erc",
+            "description": "Run KiCad schematic ERC via kicad-cli.",
+            "parameters": {"type": "object", "properties": {"sch_path": {"type": "string"}}, "required": ["sch_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_drc",
+            "description": "Run KiCad PCB DRC via kicad-cli.",
+            "parameters": {"type": "object", "properties": {"pcb_path": {"type": "string"}}, "required": ["pcb_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_kicad_libraries",
+            "description": "Search KiCad 10 symbol and footprint libraries.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "kind": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_schematic_symbol",
+            "description": "Insert a symbol from KiCad libraries into .kicad_sch with auto-checkpoint.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "lib_id": {"type": "string"},
+                    "reference": {"type": "string"},
+                    "value": {"type": "string"},
+                    "x_mm": {"type": "number"},
+                    "y_mm": {"type": "number"},
+                    "footprint": {"type": "string"},
+                    "angle": {"type": "number"},
+                },
+                "required": ["sch_path", "lib_id", "reference", "value", "x_mm", "y_mm"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_schematic_wires",
+            "description": "Add wires to .kicad_sch. wires=[{x1, y1, x2, y2}].",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "wires": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["sch_path", "wires"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_schematic_labels",
+            "description": "Add net labels to .kicad_sch. labels=[{name, x, y, kind, angle}].",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "labels": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["sch_path", "labels"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_schematic_label",
+            "description": "Rename all occurrences of a net label in .kicad_sch.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "old_name": {"type": "string"},
+                    "new_name": {"type": "string"},
+                },
+                "required": ["sch_path", "old_name", "new_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_schematic_items",
+            "description": "Delete symbols by Reference and/or labels by name from .kicad_sch.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sch_path": {"type": "string"},
+                    "references": {"type": "array", "items": {"type": "string"}},
+                    "labels": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["sch_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_pcb_pads_and_nets",
+            "description": "Read exact pad (x_mm, y_mm) coordinates, pad numbers, and net names from live KiCad PCB.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "refs": {"type": "array", "items": {"type": "string"}},
+                    "net_name": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_pcb_tracks",
+            "description": "Add copper tracks live in KiCad PCB RAM (Ctrl+Z undoable). tracks=[{net, layer, width_mm, points:[[x,y],...]}].",
+            "parameters": {
+                "type": "object",
+                "properties": {"tracks": {"type": "array", "items": {"type": "object"}}},
+                "required": ["tracks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_pcb_vias",
+            "description": "Add vias live in KiCad PCB RAM (Ctrl+Z undoable). vias=[{net, x_mm, y_mm, diameter_mm, drill_mm}].",
+            "parameters": {
+                "type": "object",
+                "properties": {"vias": {"type": "array", "items": {"type": "object"}}},
+                "required": ["vias"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_pcb_tracks_and_vias",
+            "description": "Delete tracks/vias by net name or layer live in KiCad PCB RAM (Ctrl+Z undoable).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "net_names": {"type": "array", "items": {"type": "string"}},
+                    "layer": {"type": "string"},
+                    "delete_all": {"type": "boolean"},
+                },
+            },
+        },
+    },
+]
+
+_TOOL_DISPATCH = {
+    "get_board_summary": lambda a: kt.get_board_summary(),
+    "get_schematic_summary": lambda a: kt.get_schematic_summary(a["sch_path"]),
+    "extract_datasheet": lambda a: kt.extract_datasheet(a["pdf_path"], a.get("query", "")),
+    "get_datasheet_specs": lambda a: kt.get_datasheet_specs(a["project_dir"]),
+    "save_datasheet_spec": lambda a: kt.save_datasheet_spec(a["project_dir"], a["part_name"], a["spec"]),
+    "create_checkpoint": lambda a: kt.create_checkpoint(a["project_dir"], a.get("label", "ai_edit")),
+    "update_symbol_property": lambda a: kt.update_symbol_property(a["sch_path"], a["reference"], a["property_name"], a["new_value"]),
+    "move_footprints": lambda a: kt.move_footprints(a["moves"]),
+    "highlight_items": lambda a: kt.highlight_items(a["refs"]),
+    "run_erc": lambda a: kt.run_erc(a["sch_path"]),
+    "run_drc": lambda a: kt.run_drc(a["pcb_path"]),
+    "search_kicad_libraries": lambda a: kt.search_kicad_libraries(a["query"], a.get("kind", "both")),
+    "add_schematic_symbol": lambda a: kt.add_schematic_symbol(
+        a["sch_path"], a["lib_id"], a["reference"], a["value"], a["x_mm"], a["y_mm"],
+        footprint=a.get("footprint", ""), angle=a.get("angle", 0.0),
+    ),
+    "add_schematic_wires": lambda a: kt.add_schematic_wires(a["sch_path"], a["wires"]),
+    "add_schematic_labels": lambda a: kt.add_schematic_labels(a["sch_path"], a["labels"]),
+    "rename_schematic_label": lambda a: kt.rename_schematic_label(a["sch_path"], a["old_name"], a["new_name"]),
+    "delete_schematic_items": lambda a: kt.delete_schematic_items(
+        a["sch_path"], references=a.get("references"), labels=a.get("labels"),
+    ),
+    "get_pcb_pads_and_nets": lambda a: kt.get_pcb_pads_and_nets(refs=a.get("refs"), net_name=a.get("net_name", "")),
+    "add_pcb_tracks": lambda a: kt.add_pcb_tracks(a["tracks"]),
+    "add_pcb_vias": lambda a: kt.add_pcb_vias(a["vias"]),
+    "delete_pcb_tracks_and_vias": lambda a: kt.delete_pcb_tracks_and_vias(
+        net_names=a.get("net_names"), layer=a.get("layer", ""), delete_all=a.get("delete_all", False),
+    ),
+}
+
+
+async def stream_direct_api(
+    messages: list[dict[str, Any]],
+    api_cfg: dict[str, Any],
+    context: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    base_url = (api_cfg.get("base_url") or "https://opencode.ai/zen/v1").rstrip("/")
+    api_key = (api_cfg.get("api_key") or "").strip()
+    model = (api_cfg.get("model") or "gpt-4o-mini").strip()
+
+    if not api_key:
+        yield {"type": "error", "text": "Direct API key is not configured. Click 'API' to add your key & endpoint."}
+        yield {"type": "done"}
+        return
+
+    convo = [{"role": "system", "content": build_system_prompt(context)}] + list(messages)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+    for _round in range(10):
+        yield {"type": "status", "text": f"Calling {model} (step {_round + 1})..."}
+        payload = {
+            "model": model,
+            "messages": convo,
+            "tools": DIRECT_TOOLS_SCHEMA,
+            "tool_choice": "auto",
+        }
+        try:
+            resp = await asyncio.to_thread(
+                requests.post,
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=90,
+            )
+            if resp.status_code >= 400:
+                yield {"type": "error", "text": f"API HTTP {resp.status_code}: {resp.text[:500]}"}
+                break
+            data = resp.json()
+        except Exception as e:
+            yield {"type": "error", "text": f"API request failed: {e}"}
+            break
+
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
+        convo.append(msg)
+
+        if content:
+            yield {"type": "text", "text": content}
+
+        if not tool_calls:
+            break
+
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            tname = fn.get("name", "")
+            try:
+                targs = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                targs = {}
+            yield {"type": "tool_call", "name": tname, "args": targs}
+            handler = _TOOL_DISPATCH.get(tname)
+            if handler:
+                try:
+                    result = await asyncio.to_thread(handler, targs)
+                except Exception as e:
+                    result = {"ok": False, "error": str(e)}
+            else:
+                result = {"ok": False, "error": f"Unknown tool: {tname}"}
+            out_str = json.dumps(result, ensure_ascii=False)
+            yield {"type": "tool_result", "name": tname, "output": out_str[:2000]}
+            convo.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_str})
+
+    yield {"type": "done"}
