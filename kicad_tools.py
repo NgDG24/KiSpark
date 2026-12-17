@@ -1,0 +1,1335 @@
+"""Deterministic, quota-saving KiCad 10 engineering tools for KiSpark.
+
+Provides safe schematic/PCB inspection, datasheet constraint extraction,
+checkpoint/rollback, live KiCad IPC edits, and kicad-cli ERC/DRC verification.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+def find_kicad_cli() -> str | None:
+    env_cli = os.environ.get("KICAD_CLI", "").strip()
+    if env_cli and os.path.isfile(env_cli):
+        return env_cli
+    found = shutil.which("kicad-cli")
+    if found:
+        return found
+    for ver in ("10.0", "9.0", "8.0"):
+        cand = Path(f"C:/Program Files/KiCad/{ver}/bin/kicad-cli.exe")
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def find_kicad_share_dir() -> Path | None:
+    for ver in ("10.0", "9.0", "8.0"):
+        cand = Path(f"C:/Program Files/KiCad/{ver}/share/kicad")
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _forge_dir(project_dir: str) -> Path:
+    d = Path(project_dir) / ".kispark"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# Checkpoints & Safety
+# ---------------------------------------------------------------------------
+
+def create_checkpoint(project_dir: str, label: str = "manual") -> dict[str, Any]:
+    """Snapshot all .kicad_sch, .kicad_pcb, .kicad_pro files in project_dir."""
+    pdir = Path(project_dir)
+    if not pdir.is_dir():
+        return {"ok": False, "error": f"Project directory not found: {project_dir}"}
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_")[:40] or "snap"
+    cid = f"{ts}_{safe_label}"
+    cdir = _forge_dir(project_dir) / "checkpoints" / cid
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    copied: list[str] = []
+    for ext in ("*.kicad_sch", "*.kicad_pcb", "*.kicad_pro"):
+        for f in pdir.glob(ext):
+            shutil.copy2(f, cdir / f.name)
+            copied.append(f.name)
+
+    meta = {
+        "id": cid,
+        "label": label,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "files": copied,
+    }
+    (cdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return {"ok": True, "checkpoint": meta}
+
+
+def list_checkpoints(project_dir: str) -> dict[str, Any]:
+    croot = _forge_dir(project_dir) / "checkpoints"
+    if not croot.is_dir():
+        return {"ok": True, "checkpoints": []}
+    items: list[dict[str, Any]] = []
+    for d in sorted(croot.iterdir(), reverse=True):
+        meta_path = d / "meta.json"
+        if meta_path.is_file():
+            try:
+                items.append(json.loads(meta_path.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    return {"ok": True, "checkpoints": items[:30]}
+
+
+def rollback_checkpoint(project_dir: str, checkpoint_id: str) -> dict[str, Any]:
+    """Restore schematic/PCB files from a saved checkpoint (creates a safety backup first)."""
+    pdir = Path(project_dir)
+    cdir = _forge_dir(project_dir) / "checkpoints" / checkpoint_id
+    if not cdir.is_dir():
+        return {"ok": False, "error": f"Checkpoint not found: {checkpoint_id}"}
+
+    # Always snapshot current state before overwriting
+    create_checkpoint(project_dir, f"before_rollback_{checkpoint_id[:15]}")
+    restored: list[str] = []
+    for f in cdir.iterdir():
+        if f.name == "meta.json":
+            continue
+        shutil.copy2(f, pdir / f.name)
+        restored.append(f.name)
+    return {"ok": True, "restored": restored, "checkpoint_id": checkpoint_id}
+
+
+def _check_autosave_guard(sch_path: Path) -> str | None:
+    """Warn/block if KiCad has a newer _autosave file (unsaved Schematic Editor edits)."""
+    autosave = sch_path.parent / f"_autosave-{sch_path.name}"
+    if autosave.is_file() and autosave.stat().st_mtime > sch_path.stat().st_mtime:
+        return (
+            f"Refused: '{autosave.name}' is newer than '{sch_path.name}'. "
+            "Save (Ctrl+S) or discard unsaved edits in KiCad Schematic Editor first."
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Datasheet Extraction & Constraints Gate
+# ---------------------------------------------------------------------------
+
+def extract_datasheet(pdf_path: str, query: str = "", max_chars: int = 12000) -> dict[str, Any]:
+    """Extract text from a PDF datasheet with local caching to save AI tokens."""
+    p = Path(pdf_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"PDF not found: {pdf_path}"}
+
+    cache_path = p.with_suffix(p.suffix + ".forge_cache.txt")
+    if cache_path.is_file() and cache_path.stat().st_mtime >= p.stat().st_mtime:
+        full_text = cache_path.read_text(encoding="utf-8", errors="replace")
+        page_count = full_text.count("\n--- PAGE ")
+    else:
+        from pypdf import PdfReader
+        reader = PdfReader(str(p))
+        page_count = len(reader.pages)
+        chunks: list[str] = []
+        for idx, page in enumerate(reader.pages, 1):
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                chunks.append(f"\n--- PAGE {idx} ---\n{txt}")
+        full_text = "\n".join(chunks)
+        try:
+            cache_path.write_text(full_text, encoding="utf-8")
+        except Exception:
+            pass
+
+    if query.strip():
+        terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t]
+        pages = full_text.split("\n--- PAGE ")
+        matched = []
+        for pg in pages:
+            low = pg.lower()
+            score = sum(low.count(t) for t in terms)
+            if score > 0:
+                matched.append((score, "--- PAGE " + pg))
+        matched.sort(key=lambda x: x[0], reverse=True)
+        out = "\n".join(m[1] for m in matched)[:max_chars]
+        return {
+            "ok": True,
+            "file": p.name,
+            "pages": page_count,
+            "query": query,
+            "matched_pages": len(matched),
+            "excerpt": out,
+        }
+
+    return {
+        "ok": True,
+        "file": p.name,
+        "pages": page_count,
+        "excerpt": full_text[:max_chars],
+        "truncated": len(full_text) > max_chars,
+    }
+
+
+def _specs_path(project_dir: str) -> Path:
+    return _forge_dir(project_dir) / "datasheet_specs.json"
+
+
+def get_datasheet_specs(project_dir: str) -> dict[str, Any]:
+    sp = _specs_path(project_dir)
+    if not sp.is_file():
+        return {"ok": True, "specs": {}}
+    try:
+        return {"ok": True, "specs": json.loads(sp.read_text(encoding="utf-8"))}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def save_datasheet_spec(
+    project_dir: str,
+    part_name: str,
+    spec: dict[str, Any],
+    approved: bool = False,
+) -> dict[str, Any]:
+    """Save extracted datasheet constraints (pinout, rails, decoupling, keepouts) for review."""
+    sp = _specs_path(project_dir)
+    data: dict[str, Any] = {}
+    if sp.is_file():
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data[part_name] = {
+        "part_name": part_name,
+        "approved": approved,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        **spec,
+    }
+    sp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "part_name": part_name, "approved": approved, "total_specs": len(data)}
+
+
+# ---------------------------------------------------------------------------
+# Schematic Inspection, Safe Edits, Library Search & ERC
+# ---------------------------------------------------------------------------
+
+def _iter_sexpr_blocks(text: str, head: str):
+    """Yield top-level/nested S-expression blocks starting with `(<head> `."""
+    needle = f"({head}"
+    i = 0
+    n = len(text)
+    while True:
+        idx = text.find(needle, i)
+        if idx == -1:
+            break
+        after = idx + len(needle)
+        if after < n and text[after] not in (" ", "\t", "\r", "\n"):
+            i = after
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        j = idx
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        yield idx, j + 1, text[idx : j + 1]
+                        i = j + 1
+                        break
+            j += 1
+        else:
+            break
+
+
+def _prop_value(block: str, prop_name: str) -> str:
+    m = re.search(rf'\(property\s+"{re.escape(prop_name)}"\s+"((?:\\.|[^"\\])*)"', block)
+    return m.group(1) if m else ""
+
+
+def get_schematic_summary(sch_path: str) -> dict[str, Any]:
+    """Return a compact token-saving summary of a .kicad_sch file."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    text = p.read_text(encoding="utf-8", errors="replace")
+
+    symbols: list[dict[str, str]] = []
+    for _, _, blk in _iter_sexpr_blocks(text, "symbol"):
+        # Skip library definitions inside (lib_symbols ...) which have no (uuid ...)
+        if "(lib_id " not in blk:
+            continue
+        ref = _prop_value(blk, "Reference")
+        if not ref or ref.startswith("#"):
+            continue
+        lib_m = re.search(r'\(lib_id\s+"([^"]+)"\)', blk)
+        symbols.append({
+            "ref": ref,
+            "value": _prop_value(blk, "Value"),
+            "footprint": _prop_value(blk, "Footprint"),
+            "datasheet": _prop_value(blk, "Datasheet"),
+            "lib_id": lib_m.group(1) if lib_m else "",
+        })
+
+    labels = sorted(set(re.findall(r'\((?:global_label|label|hierarchical_label)\s+"([^"]+)"', text)))
+    sheets = re.findall(r'\(property\s+"Sheetfile"\s+"([^"]+)"', text)
+    return {
+        "ok": True,
+        "file": str(p),
+        "symbol_count": len(symbols),
+        "symbols": symbols,
+        "labels": labels,
+        "sub_sheets": sheets,
+    }
+
+
+def update_symbol_property(
+    sch_path: str,
+    reference: str,
+    property_name: str,
+    new_value: str,
+) -> dict[str, Any]:
+    """Safely update a symbol property (Value, Footprint, Datasheet, etc.) with checkpoint."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+
+    text = p.read_text(encoding="utf-8")
+    target_span = None
+    for start, end, blk in _iter_sexpr_blocks(text, "symbol"):
+        if "(lib_id " not in blk:
+            continue
+        if _prop_value(blk, "Reference") == reference:
+            target_span = (start, end, blk)
+            break
+
+    if not target_span:
+        return {"ok": False, "error": f"Symbol reference '{reference}' not found in {p.name}"}
+
+    start, end, blk = target_span
+    escaped = new_value.replace("\\", "\\\\").replace('"', '\\"')
+    pat = re.compile(rf'(\(property\s+"{re.escape(property_name)}"\s+)"(?:\\.|[^"\\])*"')
+    if not pat.search(blk):
+        return {"ok": False, "error": f"Property '{property_name}' not found on {reference}"}
+
+    create_checkpoint(str(p.parent), f"sch_prop_{reference}_{property_name}")
+    new_blk = pat.sub(rf'\1"{escaped}"', blk, count=1)
+    new_text = text[:start] + new_blk + text[end:]
+    p.write_text(new_text, encoding="utf-8")
+    return {
+        "ok": True,
+        "reference": reference,
+        "property": property_name,
+        "value": new_value,
+        "note": "Saved to disk. If Schematic Editor is open, use File -> Revert to reload.",
+    }
+
+
+def _insert_before_sch_end(text: str, snippet: str) -> str:
+    idx = text.rfind(")")
+    if idx == -1:
+        raise ValueError("Invalid .kicad_sch: missing closing ')'")
+    return text[:idx].rstrip() + "\n" + snippet.rstrip() + "\n)\n"
+
+
+def _check_balanced_parens(text: str) -> bool:
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+    return depth == 0 and not in_str
+
+
+def _extract_lib_symbol_def(lib_id: str) -> str | None:
+    """Extract a symbol S-expression from KiCad's installed .kicad_sym library and qualify its name."""
+    if ":" not in lib_id:
+        return None
+    lib_name, sym_name = lib_id.split(":", 1)
+    share = find_kicad_share_dir()
+    if not share:
+        return None
+    lib_file = share / "symbols" / f"{lib_name}.kicad_sym"
+    if not lib_file.is_file():
+        return None
+    txt = lib_file.read_text(encoding="utf-8", errors="replace")
+    for _, _, blk in _iter_sexpr_blocks(txt, "symbol"):
+        m = re.match(r'\(symbol\s+"([^"]+)"', blk)
+        if m and m.group(1) == sym_name:
+            # KiCad schematic lib_symbols requires the top symbol name to be "<lib>:<sym>"
+            return re.sub(
+                r'^\(symbol\s+"[^"]+"',
+                f'(symbol "{lib_id}"',
+                blk,
+                count=1,
+            )
+    return None
+
+
+def add_schematic_symbol(
+    sch_path: str,
+    lib_id: str,
+    reference: str,
+    value: str,
+    x_mm: float,
+    y_mm: float,
+    footprint: str = "",
+    angle: float = 0.0,
+) -> dict[str, Any]:
+    """Insert a symbol from KiCad libraries into .kicad_sch with auto-checkpoint."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+
+    text = p.read_text(encoding="utf-8")
+    # Ensure lib_symbol definition exists inside (lib_symbols ...)
+    if f'(symbol "{lib_id}"' not in text:
+        sym_def = _extract_lib_symbol_def(lib_id)
+        if not sym_def:
+            return {"ok": False, "error": f"Symbol '{lib_id}' not found in installed KiCad symbol libraries."}
+        ls_idx = text.find("(lib_symbols")
+        if ls_idx != -1:
+            for s, e, blk in _iter_sexpr_blocks(text[ls_idx:], "lib_symbols"):
+                abs_e = ls_idx + e
+                text = text[: abs_e - 1].rstrip() + "\n    " + sym_def + "\n  )" + text[abs_e:]
+                break
+
+    uid = str(uuid.uuid4())
+    esc_val = value.replace("\\", "\\\\").replace('"', '\\"')
+    esc_fp = footprint.replace("\\", "\\\\").replace('"', '\\"')
+    sym_inst = (
+        f'  (symbol (lib_id "{lib_id}") (at {x_mm:.2f} {y_mm:.2f} {angle:g}) (unit 1)\n'
+        f'    (in_bom yes) (on_board yes) (dnp no)\n'
+        f'    (uuid "{uid}")\n'
+        f'    (property "Reference" "{reference}" (at {x_mm:.2f} {y_mm - 2.54:.2f} 0) (effects (font (size 1.27 1.27))))\n'
+        f'    (property "Value" "{esc_val}" (at {x_mm:.2f} {y_mm + 2.54:.2f} 0) (effects (font (size 1.27 1.27))))\n'
+        f'    (property "Footprint" "{esc_fp}" (at {x_mm:.2f} {y_mm:.2f} 0) (effects (font (size 1.27 1.27)) hide))\n'
+        f'    (property "Datasheet" "" (at {x_mm:.2f} {y_mm:.2f} 0) (effects (font (size 1.27 1.27)) hide))\n'
+        f'  )'
+    )
+    new_text = _insert_before_sch_end(text, sym_inst)
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: generated schematic S-expression has unbalanced parentheses."}
+
+    create_checkpoint(str(p.parent), f"sch_add_{reference}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "added": reference, "lib_id": lib_id, "at": [x_mm, y_mm], "uuid": uid}
+
+
+def add_schematic_wires(sch_path: str, wires: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add wires to .kicad_sch. wires=[{"x1": 100.0, "y1": 80.0, "x2": 110.0, "y2": 80.0}, ...]."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+    if not wires:
+        return {"ok": False, "error": "No wires provided."}
+
+    lines = []
+    for w in wires:
+        uid = str(uuid.uuid4())
+        lines.append(
+            f'  (wire (pts (xy {float(w["x1"]):.2f} {float(w["y1"]):.2f}) '
+            f'(xy {float(w["x2"]):.2f} {float(w["y2"]):.2f})) '
+            f'(stroke (width 0) (type default)) (uuid "{uid}"))'
+        )
+    text = p.read_text(encoding="utf-8")
+    new_text = _insert_before_sch_end(text, "\n".join(lines))
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: unbalanced parentheses."}
+
+    create_checkpoint(str(p.parent), f"sch_wires_{len(wires)}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "wires_added": len(wires)}
+
+
+def add_schematic_labels(sch_path: str, labels: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add net labels to .kicad_sch. labels=[{"name": "VCC_3V3", "x": 100.0, "y": 80.0, "kind": "global_label", "angle": 0}]."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+    if not labels:
+        return {"ok": False, "error": "No labels provided."}
+
+    lines = []
+    for lb in labels:
+        kind = str(lb.get("kind") or "label")
+        if kind not in ("label", "global_label", "hierarchical_label"):
+            kind = "label"
+        name = str(lb["name"]).replace('"', '\\"')
+        x, y = float(lb["x"]), float(lb["y"])
+        ang = float(lb.get("angle", 0))
+        uid = str(uuid.uuid4())
+        shape = f' (shape {lb.get("shape", "bidirectional")})' if kind != "label" else ""
+        lines.append(
+            f'  ({kind} "{name}"{shape} (at {x:.2f} {y:.2f} {ang:g}) '
+            f'(effects (font (size 1.27 1.27))) (uuid "{uid}"))'
+        )
+    text = p.read_text(encoding="utf-8")
+    new_text = _insert_before_sch_end(text, "\n".join(lines))
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: unbalanced parentheses."}
+
+    create_checkpoint(str(p.parent), f"sch_labels_{len(labels)}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "labels_added": len(labels)}
+
+
+def rename_schematic_label(sch_path: str, old_name: str, new_name: str) -> dict[str, Any]:
+    """Rename all label / global_label / hierarchical_label instances from old_name to new_name."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+
+    text = p.read_text(encoding="utf-8")
+    pat = re.compile(rf'(\((?:global_label|hierarchical_label|label)\s+)"{re.escape(old_name)}"')
+    esc_new = new_name.replace("\\", "\\\\").replace('"', '\\"')
+    new_text, count = pat.subn(rf'\1"{esc_new}"', text)
+    if count == 0:
+        return {"ok": False, "error": f"Label '{old_name}' not found."}
+
+    create_checkpoint(str(p.parent), f"sch_rename_{old_name}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "old_name": old_name, "new_name": new_name, "occurrences": count}
+
+
+def delete_schematic_items(
+    sch_path: str,
+    references: list[str] | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Delete symbols by Reference and/or net labels by name from .kicad_sch with auto-checkpoint."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+
+    want_refs = set(references or [])
+    want_labels = set(labels or [])
+    if not want_refs and not want_labels:
+        return {"ok": False, "error": "Provide references and/or labels to delete."}
+
+    text = p.read_text(encoding="utf-8")
+    spans: list[tuple[int, int]] = []
+    removed_refs: list[str] = []
+    removed_labels: list[str] = []
+
+    if want_refs:
+        for s, e, blk in _iter_sexpr_blocks(text, "symbol"):
+            if "(lib_id " not in blk:
+                continue
+            ref = _prop_value(blk, "Reference")
+            if ref in want_refs:
+                spans.append((s, e))
+                removed_refs.append(ref)
+
+    if want_labels:
+        for head in ("label", "global_label", "hierarchical_label"):
+            for s, e, blk in _iter_sexpr_blocks(text, head):
+                m = re.match(rf'\({head}\s+"([^"]+)"', blk)
+                if m and m.group(1) in want_labels:
+                    spans.append((s, e))
+                    removed_labels.append(m.group(1))
+
+    if not spans:
+        return {"ok": False, "error": "No matching items found to delete."}
+
+    spans.sort(key=lambda x: x[0], reverse=True)
+    new_text = text
+    for s, e in spans:
+        new_text = new_text[:s] + new_text[e:]
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: unbalanced parentheses after deletion."}
+
+    create_checkpoint(str(p.parent), "sch_delete_items")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "removed_refs": removed_refs, "removed_labels": removed_labels}
+
+
+def get_schematic_symbol_pins(lib_id: str) -> dict[str, Any]:
+    """Extract pin numbers, names, electrical types, and local (x, y) offsets from KiCad .kicad_sym."""
+    sym_def = _extract_lib_symbol_def(lib_id)
+    if not sym_def:
+        return {"ok": False, "error": f"Symbol '{lib_id}' not found in KiCad symbol libraries."}
+    pins: list[dict[str, Any]] = []
+    for _, _, pblk in _iter_sexpr_blocks(sym_def, "pin"):
+        head_m = re.match(r'\(pin\s+(\S+)\s+(\S+)', pblk)
+        at_m = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)', pblk)
+        len_m = re.search(r'\(length\s+([-\d.]+)\)', pblk)
+        name_m = re.search(r'\(name\s+"([^"]*)"', pblk)
+        num_m = re.search(r'\(number\s+"([^"]*)"', pblk)
+        pins.append({
+            "number": num_m.group(1) if num_m else "",
+            "name": name_m.group(1) if name_m else "",
+            "etype": head_m.group(1) if head_m else "",
+            "x_mm": float(at_m.group(1)) if at_m else 0.0,
+            "y_mm": float(at_m.group(2)) if at_m else 0.0,
+            "angle": float(at_m.group(3) or 0) if at_m else 0.0,
+            "length_mm": float(len_m.group(1)) if len_m else 0.0,
+        })
+    return {"ok": True, "lib_id": lib_id, "pin_count": len(pins), "pins": pins}
+
+
+def add_schematic_junctions(sch_path: str, points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add wire junctions to .kicad_sch. points=[{"x": 100.0, "y": 80.0}, ...]."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+    if not points:
+        return {"ok": False, "error": "No points provided."}
+
+    lines = [
+        f'  (junction (at {float(pt["x"]):.2f} {float(pt["y"]):.2f}) (diameter 0) (color 0 0 0 0) (uuid "{uuid.uuid4()}"))'
+        for pt in points
+    ]
+    new_text = _insert_before_sch_end(p.read_text(encoding="utf-8"), "\n".join(lines))
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: unbalanced parentheses."}
+    create_checkpoint(str(p.parent), f"sch_junctions_{len(points)}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "junctions_added": len(points)}
+
+
+def add_schematic_no_connects(sch_path: str, points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add no-connect flags (X) on unused pins in .kicad_sch. points=[{"x": 100.0, "y": 80.0}, ...]."""
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+    guard = _check_autosave_guard(p)
+    if guard:
+        return {"ok": False, "error": guard}
+    if not points:
+        return {"ok": False, "error": "No points provided."}
+
+    lines = [
+        f'  (no_connect (at {float(pt["x"]):.2f} {float(pt["y"]):.2f}) (uuid "{uuid.uuid4()}"))'
+        for pt in points
+    ]
+    new_text = _insert_before_sch_end(p.read_text(encoding="utf-8"), "\n".join(lines))
+    if not _check_balanced_parens(new_text):
+        return {"ok": False, "error": "Aborted: unbalanced parentheses."}
+    create_checkpoint(str(p.parent), f"sch_noconnect_{len(points)}")
+    p.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "no_connects_added": len(points)}
+
+
+def search_kicad_libraries(query: str, kind: str = "both", limit: int = 25) -> dict[str, Any]:
+    """Search installed KiCad 10 symbol and/or footprint libraries."""
+    share = find_kicad_share_dir()
+    if not share:
+        return {"ok": False, "error": "KiCad share/kicad directory not found."}
+    q = query.strip().lower()
+    if not q:
+        return {"ok": False, "error": "Empty query."}
+
+    results: dict[str, list[str]] = {}
+    if kind in ("symbol", "symbols", "both"):
+        syms: list[str] = []
+        sym_dir = share / "symbols"
+        if sym_dir.is_dir():
+            for lib_file in sorted(sym_dir.glob("*.kicad_sym")):
+                txt = lib_file.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'\(symbol\s+"([^"]+)"', txt):
+                    name = m.group(1)
+                    if "_" in name and name.rsplit("_", 1)[-1].isdigit():
+                        continue  # skip sub-unit like Foo_1_1
+                    if q in name.lower() or q in lib_file.stem.lower():
+                        syms.append(f"{lib_file.stem}:{name}")
+                        if len(syms) >= limit:
+                            break
+                if len(syms) >= limit:
+                    break
+        results["symbols"] = syms
+
+    if kind in ("footprint", "footprints", "both"):
+        fps: list[str] = []
+        fp_dir = share / "footprints"
+        if fp_dir.is_dir():
+            for pretty in sorted(fp_dir.glob("*.pretty")):
+                for mod in pretty.glob("*.kicad_mod"):
+                    full = f"{pretty.stem}:{mod.stem}"
+                    if q in full.lower():
+                        fps.append(full)
+                        if len(fps) >= limit:
+                            break
+                if len(fps) >= limit:
+                    break
+        results["footprints"] = fps
+
+    return {"ok": True, "query": query, **results}
+
+
+def run_erc(sch_path: str) -> dict[str, Any]:
+    """Run kicad-cli schematic ERC and return structured violations."""
+    cli = find_kicad_cli()
+    if not cli:
+        return {"ok": False, "error": "kicad-cli not found."}
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+
+    out_json = _forge_dir(str(p.parent)) / "last_erc.json"
+    proc = subprocess.run(
+        [cli, "sch", "erc", "--format", "json", "--output", str(out_json), str(p)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if not out_json.is_file():
+        return {"ok": False, "error": proc.stderr or proc.stdout or f"ERC exit {proc.returncode}"}
+
+    report = json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
+    violations: list[dict[str, Any]] = []
+    for sheet in report.get("sheets", []):
+        for v in sheet.get("violations", []):
+            violations.append({
+                "severity": v.get("severity"),
+                "type": v.get("type"),
+                "description": v.get("description"),
+                "items": [it.get("description") for it in v.get("items", [])],
+            })
+    errors = sum(1 for v in violations if v.get("severity") == "error")
+    warnings = sum(1 for v in violations if v.get("severity") == "warning")
+    return {
+        "ok": True,
+        "errors": errors,
+        "warnings": warnings,
+        "total": len(violations),
+        "violations": violations[:60],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live PCB IPC Tools (kicad-python) & DRC
+# ---------------------------------------------------------------------------
+
+def _connect_board():
+    from kipy import KiCad
+    kicad = KiCad()
+    board = kicad.get_board()
+    return kicad, board
+
+
+def get_board_summary() -> dict[str, Any]:
+    """Read live PCB state over KiCad 10 IPC API (zero file overwrite)."""
+    try:
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        tracks = board.get_tracks()
+        vias = board.get_vias()
+        nets = board.get_nets()
+        fp_list = []
+        for fp in fps:
+            pos = fp.position
+            fp_list.append({
+                "ref": fp.reference_field.text.value,
+                "value": fp.value_field.text.value,
+                "x_mm": round(pos.x / 1e6, 3),
+                "y_mm": round(pos.y / 1e6, 3),
+                "rot_deg": round(fp.orientation.degrees, 1),
+                "layer": str(fp.layer),
+            })
+        fp_list.sort(key=lambda x: x["ref"])
+        return {
+            "ok": True,
+            "board_name": getattr(board, "name", ""),
+            "footprint_count": len(fp_list),
+            "track_count": len(tracks),
+            "via_count": len(vias),
+            "net_count": len(nets),
+            "footprints": fp_list[:200],
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"KiCad IPC unavailable (open PCB Editor & enable KiCad API): {e}"}
+
+
+def move_footprints(moves: list[dict[str, Any]]) -> dict[str, Any]:
+    """Move/rotate footprints live in KiCad RAM (undoable via Ctrl+Z).
+
+    moves: [{"ref": "R1", "x_mm": 100.0, "y_mm": 80.0, "rot_deg": 90.0}, ...]
+    """
+    try:
+        from kipy.geometry import Vector2, Angle
+        _, board = _connect_board()
+        fps_by_ref = {fp.reference_field.text.value: fp for fp in board.get_footprints()}
+        to_update = []
+        missing = []
+        for m in moves:
+            ref = str(m.get("ref", ""))
+            fp = fps_by_ref.get(ref)
+            if not fp:
+                missing.append(ref)
+                continue
+            if "x_mm" in m and "y_mm" in m:
+                fp.position = Vector2.from_xy(int(round(float(m["x_mm"]) * 1e6)), int(round(float(m["y_mm"]) * 1e6)))
+            if "rot_deg" in m:
+                fp.orientation = Angle.from_degrees(float(m["rot_deg"]))
+            to_update.append(fp)
+
+        if not to_update:
+            return {"ok": False, "error": f"No matching footprints found. Missing: {missing}"}
+
+        commit = board.begin_commit()
+        board.update_items(to_update)
+        board.push_commit(commit, f"KiSpark: move {len(to_update)} footprint(s)")
+        return {"ok": True, "moved": [fp.reference_field.text.value for fp in to_update], "missing": missing}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def highlight_items(refs: list[str] | None = None) -> dict[str, Any]:
+    """Select/highlight footprints live in KiCad PCB Editor so the user sees AI progress."""
+    try:
+        _, board = _connect_board()
+        want = set(refs or [])
+        targets = [fp for fp in board.get_footprints() if fp.reference_field.text.value in want]
+        board.clear_selection()
+        if targets:
+            board.add_to_selection(targets)
+        return {"ok": True, "highlighted": [fp.reference_field.text.value for fp in targets]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_pcb_pads_and_nets(refs: list[str] | None = None, net_name: str = "") -> dict[str, Any]:
+    """Return exact pad coordinates (x_mm, y_mm), pad numbers, and net names from live KiCad PCB."""
+    try:
+        _, board = _connect_board()
+        want_refs = set(refs or [])
+        pads_out = []
+        for fp in board.get_footprints():
+            ref = fp.reference_field.text.value
+            if want_refs and ref not in want_refs:
+                continue
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                if net_name and nname != net_name:
+                    continue
+                pos = pad.position
+                pads_out.append({
+                    "ref": ref,
+                    "pad": pad.number,
+                    "net": nname,
+                    "x_mm": round(pos.x / 1e6, 3),
+                    "y_mm": round(pos.y / 1e6, 3),
+                })
+        return {"ok": True, "count": len(pads_out), "pads": pads_out[:300]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def add_pcb_tracks(tracks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add copper tracks live in KiCad PCB RAM (Ctrl+Z undoable).
+
+    tracks=[{"net": "GND", "layer": "F.Cu", "width_mm": 0.25, "points": [[x1,y1],[x2,y2],...]}]
+    """
+    try:
+        from kipy.board_types import Track
+        from kipy.geometry import Vector2
+
+        _, board = _connect_board()
+        nets_by_name = {n.name: n for n in board.get_nets()}
+        new_items = []
+        for spec in tracks:
+            pts = spec.get("points") or []
+            if len(pts) < 2:
+                continue
+            layer_name = str(spec.get("layer") or "F.Cu")
+            layer = board.get_layer_by_name(layer_name)
+            width_nm = int(round(float(spec.get("width_mm", 0.25)) * 1e6))
+            net_obj = nets_by_name.get(str(spec.get("net") or ""))
+            for i in range(len(pts) - 1):
+                t = Track()
+                t.start = Vector2.from_xy(int(round(float(pts[i][0]) * 1e6)), int(round(float(pts[i][1]) * 1e6)))
+                t.end = Vector2.from_xy(int(round(float(pts[i + 1][0]) * 1e6)), int(round(float(pts[i + 1][1]) * 1e6)))
+                t.width = width_nm
+                if layer is not None:
+                    t.layer = layer
+                if net_obj is not None:
+                    t.net = net_obj
+                new_items.append(t)
+
+        if not new_items:
+            return {"ok": False, "error": "No valid track segments provided (each track needs >=2 points)."}
+
+        commit = board.begin_commit()
+        board.create_items(new_items)
+        board.push_commit(commit, f"KiSpark: add {len(new_items)} track segment(s)")
+        return {"ok": True, "segments_added": len(new_items)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def add_pcb_vias(vias: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add vias live in KiCad PCB RAM (Ctrl+Z undoable).
+
+    vias=[{"net": "GND", "x_mm": 100.0, "y_mm": 80.0, "diameter_mm": 0.6, "drill_mm": 0.3}]
+    """
+    try:
+        from kipy.board_types import Via
+        from kipy.geometry import Vector2
+
+        _, board = _connect_board()
+        nets_by_name = {n.name: n for n in board.get_nets()}
+        new_items = []
+        for spec in vias:
+            v = Via()
+            v.position = Vector2.from_xy(int(round(float(spec["x_mm"]) * 1e6)), int(round(float(spec["y_mm"]) * 1e6)))
+            v.diameter = int(round(float(spec.get("diameter_mm", 0.6)) * 1e6))
+            v.drill_diameter = int(round(float(spec.get("drill_mm", 0.3)) * 1e6))
+            net_obj = nets_by_name.get(str(spec.get("net") or ""))
+            if net_obj is not None:
+                v.net = net_obj
+            new_items.append(v)
+
+        if not new_items:
+            return {"ok": False, "error": "No vias provided."}
+
+        commit = board.begin_commit()
+        board.create_items(new_items)
+        board.push_commit(commit, f"KiSpark: add {len(new_items)} via(s)")
+        return {"ok": True, "vias_added": len(new_items)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def delete_pcb_tracks_and_vias(
+    net_names: list[str] | None = None,
+    layer: str = "",
+    delete_all: bool = False,
+) -> dict[str, Any]:
+    """Delete tracks and/or vias by net name or layer live in KiCad PCB RAM (Ctrl+Z undoable)."""
+    try:
+        _, board = _connect_board()
+        want_nets = set(net_names or [])
+        if not delete_all and not want_nets and not layer:
+            return {"ok": False, "error": "Specify net_names, layer, or delete_all=True."}
+
+        target_layer = board.get_layer_by_name(layer) if layer else None
+        to_remove = []
+        for t in board.get_tracks():
+            if delete_all:
+                to_remove.append(t)
+                continue
+            net_ok = (not want_nets) or (getattr(t, "net", None) and t.net.name in want_nets)
+            lay_ok = (target_layer is None) or (t.layer == target_layer)
+            if net_ok and lay_ok:
+                to_remove.append(t)
+        if not layer:
+            for v in board.get_vias():
+                if delete_all or (want_nets and getattr(v, "net", None) and v.net.name in want_nets):
+                    to_remove.append(v)
+
+        if not to_remove:
+            return {"ok": True, "removed": 0}
+
+        commit = board.begin_commit()
+        board.remove_items(to_remove)
+        board.push_commit(commit, f"KiSpark: delete {len(to_remove)} track/via item(s)")
+        return {"ok": True, "removed": len(to_remove)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_pcb_tracks_and_vias(net_name: str = "", layer: str = "", limit: int = 300) -> dict[str, Any]:
+    """Read existing PCB tracks (with width_mm, layer, net, start/end) and vias (with diameter/drill)."""
+    try:
+        _, board = _connect_board()
+        target_layer = board.get_layer_by_name(layer) if layer else None
+        tracks_out = []
+        width_by_net: dict[str, set[float]] = {}
+        for t in board.get_tracks():
+            nname = t.net.name if getattr(t, "net", None) else ""
+            if net_name and nname != net_name:
+                continue
+            if target_layer is not None and t.layer != target_layer:
+                continue
+            w_mm = round(t.width / 1e6, 4)
+            width_by_net.setdefault(nname, set()).add(w_mm)
+            if len(tracks_out) < limit:
+                tracks_out.append({
+                    "net": nname,
+                    "layer": board.get_layer_name(t.layer),
+                    "width_mm": w_mm,
+                    "start_mm": [round(t.start.x / 1e6, 3), round(t.start.y / 1e6, 3)],
+                    "end_mm": [round(t.end.x / 1e6, 3), round(t.end.y / 1e6, 3)],
+                })
+
+        vias_out = []
+        for v in board.get_vias():
+            nname = v.net.name if getattr(v, "net", None) else ""
+            if net_name and nname != net_name:
+                continue
+            if len(vias_out) < limit:
+                vias_out.append({
+                    "net": nname,
+                    "x_mm": round(v.position.x / 1e6, 3),
+                    "y_mm": round(v.position.y / 1e6, 3),
+                    "diameter_mm": round(v.diameter / 1e6, 4),
+                    "drill_mm": round(v.drill_diameter / 1e6, 4),
+                })
+
+        widths_summary = {k: sorted(vals) for k, vals in sorted(width_by_net.items())}
+        return {
+            "ok": True,
+            "track_count": len(tracks_out),
+            "via_count": len(vias_out),
+            "widths_by_net_mm": widths_summary,
+            "tracks": tracks_out,
+            "vias": vias_out,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_pcb_design_rules() -> dict[str, Any]:
+    """Read copper layer count, stackup info, and netclass rules (clearance, track width, via size)."""
+    try:
+        _, board = _connect_board()
+        nets = board.get_nets()
+        nc_map = board.get_netclass_for_nets(nets) if nets else {}
+        seen: dict[str, dict[str, Any]] = {}
+        for net_obj in nets:
+            nc = nc_map.get(net_obj.name)
+            if not nc:
+                continue
+            if nc.name not in seen:
+                seen[nc.name] = {
+                    "name": nc.name,
+                    "clearance_mm": round(nc.clearance / 1e6, 4) if nc.clearance is not None else None,
+                    "track_width_mm": round(nc.track_width / 1e6, 4) if nc.track_width is not None else None,
+                    "via_diameter_mm": round(nc.via_diameter / 1e6, 4) if nc.via_diameter is not None else None,
+                    "via_drill_mm": round(nc.via_drill / 1e6, 4) if nc.via_drill is not None else None,
+                    "nets": [],
+                }
+            seen[nc.name]["nets"].append(net_obj.name)
+        return {
+            "ok": True,
+            "copper_layers": board.get_copper_layer_count(),
+            "netclasses": list(seen.values()),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_board_outline() -> dict[str, Any]:
+    """Read current Edge.Cuts outline shapes and bounding box from live KiCad PCB."""
+    try:
+        _, board = _connect_board()
+        edge_layer = board.get_layer_by_name("Edge.Cuts")
+        shapes = [s for s in board.get_shapes() if s.layer == edge_layer]
+        xs: list[float] = []
+        ys: list[float] = []
+        items_out = []
+        for s in shapes:
+            bb = board.get_item_bounding_box(s)
+            if bb:
+                xs.extend([bb.pos.x / 1e6, (bb.pos.x + bb.size.x) / 1e6])
+                ys.extend([bb.pos.y / 1e6, (bb.pos.y + bb.size.y) / 1e6])
+            items_out.append(type(s).__name__)
+        bbox = {
+            "min_x_mm": round(min(xs), 3),
+            "min_y_mm": round(min(ys), 3),
+            "max_x_mm": round(max(xs), 3),
+            "max_y_mm": round(max(ys), 3),
+            "width_mm": round(max(xs) - min(xs), 3),
+            "height_mm": round(max(ys) - min(ys), 3),
+        } if xs and ys else None
+        return {"ok": True, "shape_count": len(shapes), "types": items_out, "bbox": bbox}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def set_board_outline(
+    min_x_mm: float,
+    min_y_mm: float,
+    max_x_mm: float,
+    max_y_mm: float,
+    line_width_mm: float = 0.1,
+) -> dict[str, Any]:
+    """Replace Edge.Cuts with a rectangular board outline live in KiCad PCB RAM (Ctrl+Z undoable)."""
+    try:
+        from kipy.board_types import BoardSegment
+        from kipy.geometry import Vector2
+
+        if max_x_mm <= min_x_mm or max_y_mm <= min_y_mm:
+            return {"ok": False, "error": "Invalid outline coordinates: max must be > min."}
+
+        _, board = _connect_board()
+        edge_layer = board.get_layer_by_name("Edge.Cuts")
+        old_edges = [s for s in board.get_shapes() if s.layer == edge_layer]
+
+        corners = [
+            (min_x_mm, min_y_mm),
+            (max_x_mm, min_y_mm),
+            (max_x_mm, max_y_mm),
+            (min_x_mm, max_y_mm),
+        ]
+        new_segs = []
+        w_nm = int(round(line_width_mm * 1e6))
+        for i in range(4):
+            x1, y1 = corners[i]
+            x2, y2 = corners[(i + 1) % 4]
+            seg = BoardSegment()
+            seg.layer = edge_layer
+            seg.attributes.stroke.width = w_nm
+            seg.start = Vector2.from_xy(int(round(x1 * 1e6)), int(round(y1 * 1e6)))
+            seg.end = Vector2.from_xy(int(round(x2 * 1e6)), int(round(y2 * 1e6)))
+            new_segs.append(seg)
+
+        commit = board.begin_commit()
+        if old_edges:
+            board.remove_items(old_edges)
+        board.create_items(new_segs)
+        board.push_commit(
+            commit,
+            f"KiSpark: set board outline {max_x_mm - min_x_mm:.2f}x{max_y_mm - min_y_mm:.2f} mm",
+        )
+        return {
+            "ok": True,
+            "removed_edges": len(old_edges),
+            "width_mm": round(max_x_mm - min_x_mm, 3),
+            "height_mm": round(max_y_mm - min_y_mm, 3),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def flip_footprints(refs: list[str]) -> dict[str, Any]:
+    """Flip footprints between F.Cu and B.Cu live in KiCad PCB RAM (Ctrl+Z undoable)."""
+    try:
+        _, board = _connect_board()
+        want = set(refs)
+        targets = [fp for fp in board.get_footprints() if fp.reference_field.text.value in want]
+        if not targets:
+            return {"ok": False, "error": f"No matching footprints found for {refs}"}
+        commit = board.begin_commit()
+        flipped = board.flip_items(targets)
+        board.push_commit(commit, f"KiSpark: flip {len(flipped)} footprint(s)")
+        return {"ok": True, "flipped_count": len(flipped)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def manage_pcb_zones(
+    action: str = "list",
+    net_name: str = "GND",
+    layer: str = "B.Cu",
+    points: list[list[float]] | None = None,
+    clearance_mm: float = 0.2,
+    min_thickness_mm: float = 0.2,
+) -> dict[str, Any]:
+    """Manage copper pour zones live in KiCad PCB RAM: action='list'|'add'|'delete'|'refill'."""
+    try:
+        _, board = _connect_board()
+        if action == "list":
+            zones_out = []
+            for z in board.get_zones():
+                zones_out.append({
+                    "name": z.name,
+                    "net": z.net.name if getattr(z, "net", None) else "",
+                    "layers": [board.get_layer_name(l) for l in z.layers],
+                    "filled": bool(z.filled),
+                    "clearance_mm": round(z.clearance / 1e6, 4),
+                })
+            return {"ok": True, "count": len(zones_out), "zones": zones_out}
+
+        if action == "refill":
+            board.refill_zones()
+            return {"ok": True, "action": "refill"}
+
+        if action == "delete":
+            to_del = [z for z in board.get_zones() if not net_name or (getattr(z, "net", None) and z.net.name == net_name)]
+            if not to_del:
+                return {"ok": True, "removed": 0}
+            commit = board.begin_commit()
+            board.remove_items(to_del)
+            board.push_commit(commit, f"KiSpark: delete {len(to_del)} zone(s)")
+            return {"ok": True, "removed": len(to_del)}
+
+        if action == "add":
+            from kipy.board_types import Zone, PolygonWithHoles, PolyLineNode
+            if not points or len(points) < 3:
+                return {"ok": False, "error": "Provide points=[[x1,y1],[x2,y2],...] (>=3 points) to add a zone."}
+            nets_by_name = {n.name: n for n in board.get_nets()}
+            net_obj = nets_by_name.get(net_name)
+            if not net_obj:
+                return {"ok": False, "error": f"Net '{net_name}' not found on board."}
+            z = Zone()
+            z.net = net_obj
+            z.layers = [board.get_layer_by_name(layer)]
+            z.clearance = int(round(clearance_mm * 1e6))
+            z.min_thickness = int(round(min_thickness_mm * 1e6))
+            poly = PolygonWithHoles()
+            for pt in points:
+                poly.outline.append(PolyLineNode.from_xy(int(round(float(pt[0]) * 1e6)), int(round(float(pt[1]) * 1e6))))
+            poly.outline.closed = True
+            z.outline = poly
+            commit = board.begin_commit()
+            board.create_items([z])
+            board.push_commit(commit, f"KiSpark: add {net_name} zone on {layer}")
+            board.refill_zones()
+            return {"ok": True, "added_net": net_name, "layer": layer}
+
+        return {"ok": False, "error": f"Unknown zone action: {action}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def add_pcb_text(
+    text: str,
+    x_mm: float,
+    y_mm: float,
+    layer: str = "F.Silkscreen",
+    size_mm: float = 1.0,
+    angle_deg: float = 0.0,
+) -> dict[str, Any]:
+    """Add silkscreen or copper text live in KiCad PCB RAM (Ctrl+Z undoable)."""
+    try:
+        from kipy.board_types import BoardText
+        from kipy.geometry import Vector2, Angle
+
+        _, board = _connect_board()
+        bt_item = BoardText()
+        bt_item.value = text
+        bt_item.layer = board.get_layer_by_name(layer)
+        bt_item.position = Vector2.from_xy(int(round(x_mm * 1e6)), int(round(y_mm * 1e6)))
+        bt_item.attributes.size = Vector2.from_xy(int(round(size_mm * 1e6)), int(round(size_mm * 1e6)))
+        bt_item.attributes.angle = Angle.from_degrees(angle_deg)
+        commit = board.begin_commit()
+        board.create_items([bt_item])
+        board.push_commit(commit, f"KiSpark: add text '{text[:20]}'")
+        return {"ok": True, "text": text, "layer": layer, "at": [x_mm, y_mm]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def run_drc(pcb_path: str) -> dict[str, Any]:
+    """Run kicad-cli PCB DRC and return structured violations."""
+    cli = find_kicad_cli()
+    if not cli:
+        return {"ok": False, "error": "kicad-cli not found."}
+    p = Path(pcb_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"PCB not found: {pcb_path}"}
+
+    out_json = _forge_dir(str(p.parent)) / "last_drc.json"
+    proc = subprocess.run(
+        [cli, "pcb", "drc", "--format", "json", "--output", str(out_json), str(p)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if not out_json.is_file():
+        return {"ok": False, "error": proc.stderr or proc.stdout or f"DRC exit {proc.returncode}"}
+
+    report = json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
+    violations = [
+        {
+            "severity": v.get("severity"),
+            "type": v.get("type"),
+            "description": v.get("description"),
+        }
+        for v in report.get("violations", [])
+    ]
+    unconnected = [
+        {"description": u.get("description")}
+        for u in report.get("unconnected_items", [])
+    ]
+    errors = sum(1 for v in violations if v.get("severity") == "error")
+    warnings = sum(1 for v in violations if v.get("severity") == "warning")
+    return {
+        "ok": True,
+        "errors": errors,
+        "warnings": warnings,
+        "unconnected_count": len(unconnected),
+        "violations": violations[:60],
+        "unconnected": unconnected[:40],
+    }
+
+
+def audit_against_datasheets(project_dir: str, sch_path: str = "") -> dict[str, Any]:
+    """Cross-check saved datasheet specs against the project's schematic symbols."""
+    specs_res = get_datasheet_specs(project_dir)
+    if not specs_res.get("ok"):
+        return specs_res
+    specs = specs_res.get("specs", {})
+    if not specs:
+        return {"ok": True, "status": "no_specs", "message": "No datasheet specs saved yet."}
+
+    if not sch_path:
+        sch_files = list(Path(project_dir).glob("*.kicad_sch"))
+        sch_path = str(sch_files[0]) if sch_files else ""
+
+    sch_summary = get_schematic_summary(sch_path) if sch_path else {"symbols": []}
+    sym_values = " ".join(
+        f"{s.get('ref','')} {s.get('value','')} {s.get('lib_id','')}"
+        for s in sch_summary.get("symbols", [])
+    ).lower()
+
+    findings = []
+    for name, spec in specs.items():
+        findings.append({
+            "part_name": name,
+            "approved": bool(spec.get("approved")),
+            "present_in_schematic": name.lower() in sym_values,
+            "required_caps": spec.get("decoupling_caps", []),
+            "voltage_rails": spec.get("voltage_rails", []),
+            "notes": spec.get("notes", ""),
+        })
+    return {"ok": True, "checked_parts": len(findings), "findings": findings}

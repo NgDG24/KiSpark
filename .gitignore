@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.zip
+dist/
+.kispark/
+*.forge_cache.txt
+.DS_Store
+Thumbs.db

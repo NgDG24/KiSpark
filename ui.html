@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>KiSpark</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1c1f26; --panel2: #242833; --border: #2f3542;
+    --text: #e6e9ef; --muted: #8c95a6; --accent: #3b82f6; --ok: #22c55e;
+    --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { padding: 8px 10px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .brand { font-weight: 700; font-size: 13px; letter-spacing: .3px; color: #93c5fd; margin-right: auto; }
+  select, input, button, textarea { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+  select, input { padding: 4px 7px; }
+  button { padding: 4px 9px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { background: #7f1d1d; border-color: var(--err); color: #fecaca; }
+  button.small { font-size: 11px; padding: 3px 7px; }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); }
+  .pill.ok { color: #86efac; border-color: #166534; }
+  .pill.err { color: #fca5a5; border-color: #991b1b; }
+  .tabs { display: flex; gap: 4px; background: var(--panel); padding: 4px 10px; border-bottom: 1px solid var(--border); }
+  .tab { font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; color: var(--muted); border: 1px solid transparent; }
+  .tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
+  main { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .hidden { display: none !important; }
+  .msg { padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: #1e3a5f; align-self: flex-end; max-width: 90%; }
+  .msg.ai { background: var(--panel); border: 1px solid var(--border); }
+  .msg.err { background: #2c1518; border: 1px solid var(--err); color: #fecaca; }
+  .step { background: #181c24; border-left: 3px solid var(--accent); padding: 6px 8px; border-radius: 4px; font-size: 12px; }
+  .step.ok { border-left-color: var(--ok); }
+  .step summary { cursor: pointer; font-weight: 600; color: #bfdbfe; }
+  .step pre { margin: 5px 0 0; max-height: 160px; overflow: auto; font-size: 11px; color: #cbd5e1; white-space: pre-wrap; }
+  .status-bar { font-size: 11px; color: var(--muted); padding: 4px 10px; background: var(--panel); border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  footer { padding: 8px 10px; background: var(--panel); border-top: 1px solid var(--border); display: flex; gap: 6px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; padding: 7px 9px; min-height: 40px; max-height: 120px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <span class="brand">KiSpark</span>
+    <span id="projBadge" class="pill">No board</span>
+    <button class="small" onclick="runCheck('erc')">ERC</button>
+    <button class="small" onclick="runCheck('drc')">DRC</button>
+    <button class="small" onclick="showActiveApi()" title="Check active provider &amp; API">Active API</button>
+    <button class="small" onclick="newChat()">New</button>
+    <button class="small" onclick="openTab('settings')">API</button>
+  </div>
+  <div class="row">
+    <select id="backendSel" onchange="onBackendChange()">
+      <option value="opencode">OpenCode CLI</option>
+      <option value="agy">Antigravity CLI</option>
+      <option value="direct_api">Direct API (Nebius / Custom)</option>
+    </select>
+    <select id="modelSel" style="flex:1; min-width:120px;" onchange="updateActiveBadge()"></select>
+    <button class="small" onclick="loadBackends(true)" title="Refresh models">↻</button>
+  </div>
+</header>
+
+<div class="tabs">
+  <div id="t-chat" class="tab active" onclick="openTab('chat')">Chat &amp; Steps</div>
+  <div id="t-hist" class="tab" onclick="openTab('hist')">History</div>
+  <div id="t-ds" class="tab" onclick="openTab('ds')">Datasheets</div>
+  <div id="t-cp" class="tab" onclick="openTab('cp')">Checkpoints</div>
+  <div id="t-settings" class="tab" onclick="openTab('settings')">API Config</div>
+</div>
+
+<main id="pane-chat"></main>
+
+<main id="pane-hist" class="hidden">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <strong>Saved Sessions</strong>
+      <button class="primary small" onclick="newChat(); openTab('chat');">+ New Session</button>
+    </div>
+  </div>
+  <div id="histList" class="card"><span class="muted">No saved sessions yet.</span></div>
+</main>
+
+<main id="pane-ds" class="hidden">
+  <div class="card">
+    <strong>Upload Component Datasheet (PDF)</strong>
+    <div class="muted">PDF is parsed &amp; cached locally so the AI checks pinout, rails, and decoupling caps without burning quota.</div>
+    <div class="row">
+      <input type="file" id="pdfInput" accept=".pdf" />
+      <button class="primary small" onclick="uploadPdf()">Upload</button>
+    </div>
+  </div>
+  <div id="dsList" class="card"><span class="muted">No datasheets yet.</span></div>
+</main>
+
+<main id="pane-cp" class="hidden">
+  <div class="card">
+    <div class="row">
+      <input id="cpLabel" placeholder="Checkpoint label (e.g. before_routing)" style="flex:1" />
+      <button class="primary small" onclick="createCheckpoint()">Save Snapshot</button>
+    </div>
+  </div>
+  <div id="cpList" class="card"><span class="muted">No checkpoints yet.</span></div>
+</main>
+
+<main id="pane-settings" class="hidden">
+  <div class="card">
+    <strong>Direct API (Nebius / OpenCode Zen / OpenAI-compatible)</strong>
+    <div class="row">
+      <button class="small" onclick="applyPreset('https://api.tokenfactory.nebius.com/v1','Qwen/Qwen2.5-72B-Instruct')">Nebius (Token Factory)</button>
+      <button class="small" onclick="applyPreset('https://api.studio.nebius.ai/v1','meta-llama/Llama-3.3-70B-Instruct')">Nebius Studio</button>
+      <button class="small" onclick="applyPreset('https://opencode.ai/zen/v1','big-pickle')">OpenCode Zen</button>
+    </div>
+    <label class="muted">Base URL</label>
+    <input id="apiBaseUrl" placeholder="https://api.tokenfactory.nebius.com/v1" />
+    <label class="muted">Default Model ID (auto-populated from /v1/models after saving key)</label>
+    <input id="apiModel" placeholder="Qwen/Qwen2.5-72B-Instruct or meta-llama/Llama-3.3-70B-Instruct" />
+    <label class="muted">API Key</label>
+    <input id="apiKey" type="password" placeholder="Paste your Nebius / API key (leave blank to keep saved)" />
+    <div class="row">
+      <button class="primary" onclick="saveSettings()">Save &amp; Load Models</button>
+      <span id="apiStatus" class="muted"></span>
+    </div>
+  </div>
+</main>
+
+<div class="status-bar">
+  <span id="statusText">Ready</span>
+  <span id="activeApiBadge" class="pill" style="cursor:pointer" onclick="showActiveApi()" title="Click to inspect active provider &amp; endpoint">—</span>
+  <span id="checkBadge" style="margin-left:auto"></span>
+</div>
+
+<footer>
+  <textarea id="promptBox" rows="2" placeholder="Ask KiSpark (e.g. Check datasheet pinout, run ERC, optimize placement)..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg();}"></textarea>
+  <button id="sendBtn" class="primary" onclick="sendMsg()">Send</button>
+  <button id="stopBtn" class="danger hidden" onclick="stopRun()">Stop</button>
+</footer>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+let BACKENDS = {};
+let ACTIVE_RUN = null;
+
+function api(path, opts = {}) {
+  const headers = Object.assign({ "X-KiSpark-Token": TOKEN }, opts.headers || {});
+  return fetch(path, Object.assign({}, opts, { headers }));
+}
+
+function openTab(name) {
+  for (const k of ["chat", "hist", "ds", "cp", "settings"]) {
+    document.getElementById("pane-" + k).classList.toggle("hidden", k !== name);
+    document.getElementById("t-" + k).classList.toggle("active", k === name);
+  }
+  if (name === "hist") loadSessions();
+  if (name === "ds") loadDatasheets();
+  if (name === "cp") loadCheckpoints();
+  if (name === "settings") loadSettings();
+}
+
+async function loadContext() {
+  const r = await api("/api/context");
+  const d = await r.json();
+  const c = d.context || {};
+  const badge = document.getElementById("projBadge");
+  if (c.pcb_path) {
+    badge.textContent = c.pcb_path.split(/[\\/]/).pop();
+    badge.className = "pill ok";
+  } else if (c.project_dir) {
+    badge.textContent = c.project_dir.split(/[\\/]/).pop();
+    badge.className = "pill ok";
+  } else {
+    badge.textContent = "No board";
+    badge.className = "pill";
+  }
+}
+
+async function loadBackends(refresh = false) {
+  document.getElementById("statusText").textContent = "Loading models...";
+  const r = await api("/api/backends" + (refresh ? "?refresh=1" : ""));
+  BACKENDS = await r.json();
+  onBackendChange();
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+function onBackendChange() {
+  const b = document.getElementById("backendSel").value;
+  const sel = document.getElementById("modelSel");
+  sel.innerHTML = "";
+  const info = BACKENDS[b] || {};
+  if (b === "direct_api") {
+    const models = info.models || [];
+    if (models.length) {
+      for (const m of models) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.label || m.id;
+        if (m.id === info.model) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      updateActiveBadge();
+      return;
+    }
+    const opt = document.createElement("option");
+    opt.value = info.model || "";
+    opt.textContent = info.model ? `${info.model} (Direct API)` : "Configure key in API Config";
+    sel.appendChild(opt);
+    updateActiveBadge();
+    return;
+  }
+  const models = info.models || [];
+  if (!info.available) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = `${b} CLI not found`;
+    sel.appendChild(opt);
+    return;
+  }
+  if (!models.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "default";
+    sel.appendChild(opt);
+    return;
+  }
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.label || m.id;
+    sel.appendChild(opt);
+  }
+  updateActiveBadge();
+}
+
+function getActiveInfo() {
+  const b = document.getElementById("backendSel").value;
+  const model = document.getElementById("modelSel").value || "(none)";
+  const info = BACKENDS[b] || {};
+  if (b === "direct_api") {
+    return {
+      backend: "Direct API",
+      provider: info.provider || "Custom",
+      endpoint: info.base_url || "(not set)",
+      model,
+      auth: info.available ? `API Key (${info.key_hint || "set"})` : "No API key configured",
+      ready: !!info.available,
+    };
+  }
+  if (b === "opencode") {
+    return {
+      backend: "OpenCode CLI",
+      provider: model.includes("/") ? model.split("/")[0] : "opencode",
+      endpoint: info.bin || "opencode",
+      model,
+      auth: "OpenCode local CLI auth",
+      ready: !!info.available,
+    };
+  }
+  return {
+    backend: "Antigravity CLI",
+    provider: "Google Antigravity",
+    endpoint: info.bin || "agy",
+    model,
+    auth: "Antigravity local CLI auth",
+    ready: !!info.available,
+  };
+}
+
+function updateActiveBadge() {
+  const a = getActiveInfo();
+  const el = document.getElementById("activeApiBadge");
+  el.textContent = `${a.provider} · ${a.model}`;
+  el.className = "pill " + (a.ready ? "ok" : "err");
+}
+
+function showActiveApi() {
+  openTab("chat");
+  const a = getActiveInfo();
+  appendStep(`Active API: ${a.provider} (${a.backend})`, a, a.ready);
+}
+
+function appendMsg(cls, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + cls;
+  el.textContent = text;
+  const pane = document.getElementById("pane-chat");
+  pane.appendChild(el);
+  pane.scrollTop = pane.scrollHeight;
+  return el;
+}
+
+function appendStep(title, body, ok = false) {
+  const det = document.createElement("details");
+  det.className = "step" + (ok ? " ok" : "");
+  const sum = document.createElement("summary");
+  sum.textContent = title;
+  const pre = document.createElement("pre");
+  pre.textContent = typeof body === "string" ? body : JSON.stringify(body, null, 2);
+  det.appendChild(sum);
+  det.appendChild(pre);
+  const pane = document.getElementById("pane-chat");
+  pane.appendChild(det);
+  pane.scrollTop = pane.scrollHeight;
+}
+
+async function sendMsg() {
+  const box = document.getElementById("promptBox");
+  const prompt = box.value.trim();
+  if (!prompt) return;
+  openTab("chat");
+  box.value = "";
+  appendMsg("user", prompt);
+
+  const backend = document.getElementById("backendSel").value;
+  const model = document.getElementById("modelSel").value;
+  document.getElementById("sendBtn").classList.add("hidden");
+  document.getElementById("stopBtn").classList.remove("hidden");
+  document.getElementById("statusText").textContent = `Running ${backend}...`;
+
+  let aiEl = null;
+  try {
+    const resp = await api("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, backend, model }),
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const chunk of parts) {
+        const line = chunk.trim();
+        if (!line.startsWith("data:")) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === "run_id") ACTIVE_RUN = ev.id;
+        else if (ev.type === "status") document.getElementById("statusText").textContent = ev.text;
+        else if (ev.type === "thinking") appendStep("Thinking", ev.text);
+        else if (ev.type === "tool_call") appendStep("Tool → " + ev.name, ev.args);
+        else if (ev.type === "tool_result") appendStep("Result ← " + ev.name, ev.output, true);
+        else if (ev.type === "text") {
+          if (!aiEl) aiEl = appendMsg("ai", "");
+          aiEl.textContent += ev.text;
+          document.getElementById("pane-chat").scrollTop = document.getElementById("pane-chat").scrollHeight;
+        } else if (ev.type === "error") {
+          appendMsg("err", ev.text);
+        }
+      }
+    }
+  } catch (e) {
+    appendMsg("err", "Connection error: " + e);
+  } finally {
+    ACTIVE_RUN = null;
+    document.getElementById("sendBtn").classList.remove("hidden");
+    document.getElementById("stopBtn").classList.add("hidden");
+    document.getElementById("statusText").textContent = "Ready";
+  }
+}
+
+async function stopRun() {
+  await api("/api/stop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ run_id: ACTIVE_RUN || "" }),
+  });
+  document.getElementById("statusText").textContent = "Stopped";
+}
+
+async function newChat() {
+  await api("/api/reset", { method: "POST" });
+  document.getElementById("pane-chat").innerHTML = "";
+}
+
+async function loadSessions() {
+  const r = await api("/api/sessions");
+  const d = await r.json();
+  const box = document.getElementById("histList");
+  const list = d.sessions || [];
+  if (!list.length) { box.innerHTML = '<span class="muted">No saved sessions yet.</span>'; return; }
+  box.innerHTML = "";
+  for (const s of list) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.justifyContent = "space-between";
+    row.style.borderBottom = "1px solid var(--border)";
+    row.style.paddingBottom = "6px";
+    const info = document.createElement("div");
+    info.style.cursor = "pointer";
+    info.style.flex = "1";
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = s.title;
+    info.appendChild(titleEl);
+    if (s.active) {
+      const badge = document.createElement("span");
+      badge.className = "pill ok";
+      badge.style.marginLeft = "6px";
+      badge.textContent = "Active";
+      info.appendChild(badge);
+    }
+    const sub = document.createElement("div");
+    sub.className = "muted";
+    sub.textContent = `${s.updated_at} · ${s.backend || '—'} · ${s.model || '—'}`;
+    info.appendChild(sub);
+    info.onclick = () => openSession(s.id);
+    const del = document.createElement("button");
+    del.className = "small";
+    del.textContent = "Delete";
+    del.onclick = async () => {
+      await api("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
+      loadSessions();
+    };
+    row.appendChild(info);
+    row.appendChild(del);
+    box.appendChild(row);
+  }
+}
+
+async function openSession(sid) {
+  const r = await api("/api/sessions/" + encodeURIComponent(sid));
+  const d = await r.json();
+  if (!d.ok) return;
+  const sess = d.session;
+  const pane = document.getElementById("pane-chat");
+  pane.innerHTML = "";
+  for (const ev of (sess.events || [])) {
+    if (ev.type === "user") appendMsg("user", ev.text || "");
+    else if (ev.type === "text") appendMsg("ai", ev.text || "");
+    else if (ev.type === "error") appendMsg("err", ev.text || "");
+    else if (ev.type === "tool_call") appendStep("Tool → " + ev.name, ev.args);
+    else if (ev.type === "tool_result") appendStep("Result ← " + ev.name, ev.output, true);
+  }
+  if (sess.backend) {
+    document.getElementById("backendSel").value = sess.backend;
+    onBackendChange();
+    if (sess.model) {
+      document.getElementById("modelSel").value = sess.model;
+      updateActiveBadge();
+    }
+  }
+  openTab("chat");
+}
+
+async function restoreLatestSession() {
+  const r = await api("/api/sessions");
+  const d = await r.json();
+  const list = d.sessions || [];
+  if (list.length) await openSession(list[0].id);
+}
+
+async function runCheck(kind) {
+  document.getElementById("statusText").textContent = `Running ${kind.toUpperCase()}...`;
+  const r = await api("/api/" + kind, { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) {
+    appendMsg("err", `${kind.toUpperCase()}: ${d.error}`);
+  } else {
+    const ok = d.errors === 0 && (d.unconnected_count || 0) === 0;
+    const badge = document.getElementById("checkBadge");
+    badge.className = "pill " + (ok ? "ok" : "err");
+    badge.textContent = `${kind.toUpperCase()}: ${d.errors} err / ${d.warnings} warn`;
+    appendStep(`${kind.toUpperCase()} Result (${d.errors} errors, ${d.warnings} warnings)`, d, ok);
+  }
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function loadCheckpoints() {
+  const r = await api("/api/checkpoints");
+  const d = await r.json();
+  const box = document.getElementById("cpList");
+  const list = d.checkpoints || [];
+  if (!list.length) { box.innerHTML = '<span class="muted">No checkpoints yet.</span>'; return; }
+  box.innerHTML = "";
+  for (const cp of list) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.justifyContent = "space-between";
+    row.innerHTML = `<div><strong>${cp.label}</strong><div class="muted">${cp.created_at} (${(cp.files||[]).length} files)</div></div>`;
+    const btn = document.createElement("button");
+    btn.className = "small";
+    btn.textContent = "Restore";
+    btn.onclick = async () => {
+      const rr = await api("/api/rollback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkpoint_id: cp.id }) });
+      const rd = await rr.json();
+      alert(rd.ok ? "Restored: " + rd.restored.join(", ") : "Error: " + rd.error);
+    };
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+}
+
+async function createCheckpoint() {
+  const label = document.getElementById("cpLabel").value.trim() || "manual";
+  const r = await api("/api/checkpoints", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label }) });
+  const d = await r.json();
+  if (!d.ok) alert(d.error);
+  document.getElementById("cpLabel").value = "";
+  loadCheckpoints();
+}
+
+async function loadDatasheets() {
+  const r = await api("/api/datasheets");
+  const d = await r.json();
+  const box = document.getElementById("dsList");
+  const pdfs = d.pdfs || [];
+  const specs = Object.values(d.specs || {});
+  if (!pdfs.length && !specs.length) { box.innerHTML = '<span class="muted">No datasheets yet.</span>'; return; }
+  box.innerHTML = "";
+  for (const p of pdfs) {
+    const div = document.createElement("div");
+    div.className = "muted";
+    div.textContent = "PDF: " + p;
+    box.appendChild(div);
+  }
+  for (const sp of specs) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.justifyContent = "space-between";
+    row.innerHTML = `<div><strong>${sp.part_name}</strong> <span class="pill ${sp.approved ? 'ok' : ''}">${sp.approved ? 'Approved' : 'Pending'}</span></div>`;
+    const btn = document.createElement("button");
+    btn.className = "small";
+    btn.textContent = sp.approved ? "Unapprove" : "Approve";
+    btn.onclick = async () => {
+      await api("/api/datasheets/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ part_name: sp.part_name, approved: !sp.approved }) });
+      loadDatasheets();
+    };
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+}
+
+async function uploadPdf() {
+  const inp = document.getElementById("pdfInput");
+  if (!inp.files.length) return;
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  const r = await api("/api/datasheets/upload", { method: "POST", body: fd });
+  const d = await r.json();
+  alert(d.ok ? `Uploaded ${d.name} (${d.pages} pages)` : "Error: " + d.error);
+  loadDatasheets();
+}
+
+async function loadSettings() {
+  const r = await api("/api/settings");
+  const d = await r.json();
+  document.getElementById("apiBaseUrl").value = d.base_url || "";
+  document.getElementById("apiModel").value = d.model || "";
+  document.getElementById("apiStatus").textContent = d.has_key ? "Key saved" : "No key set";
+}
+
+function applyPreset(url, model) {
+  document.getElementById("apiBaseUrl").value = url;
+  if (!document.getElementById("apiModel").value.trim()) {
+    document.getElementById("apiModel").value = model;
+  }
+}
+
+async function saveSettings() {
+  const body = {
+    base_url: document.getElementById("apiBaseUrl").value,
+    model: document.getElementById("apiModel").value,
+    api_key: document.getElementById("apiKey").value,
+  };
+  await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  document.getElementById("apiKey").value = "";
+  document.getElementById("apiStatus").textContent = "Saved!";
+  loadBackends(true);
+}
+
+loadContext();
+loadBackends().then(restoreLatestSession);
+setInterval(loadContext, 5000);
+</script>
+</body>
+</html>
