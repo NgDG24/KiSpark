@@ -7,12 +7,13 @@ A lightweight, datasheet-driven AI engineering plugin natively docked inside **K
   - **OpenCode CLI** (auto-discovers models, isolated data/config dir, attached `kispark` MCP server)
   - **Antigravity CLI (`agy`)** (auto-discovers models + MCP server)
   - **Direct API (OpenAI-compatible):** built-in presets for **Nebius Token Factory**, **Nebius AI Studio**, **OpenCode Zen**, or any custom endpoint with live `/v1/models` discovery and native tool calling
-- **Live Execution Visibility:** streams every thinking step, tool call, and tool output directly in the docked panel, with live PCB component highlighting and a working **Stop** button.
-- **Schematic & PCB Editing Tools (24 MCP / 21 Direct API tools):**
-  - **Schematic:** `get_schematic_summary`, `search_kicad_libraries`, `add_schematic_symbol`, `update_symbol_property`, `add_schematic_wires`, `add_schematic_labels`, `rename_schematic_label`, `delete_schematic_items`, `run_erc`
-  - **PCB (Live KiCad IPC — `Ctrl+Z` undoable):** `get_board_summary`, `get_pcb_pads_and_nets`, `move_footprints`, `add_pcb_tracks`, `add_pcb_vias`, `delete_pcb_tracks_and_vias`, `highlight_items`, `run_drc`
+- **Live Execution & Gemini-Style UI:** Markdown rendering (tables, code blocks, lists), collapsible Thinking & Tool Steps drawer, inline 3D PCB / SVG Schematic previews, and a per-turn **Review Changes (Accept / Rollback)** bar.
+- **Schematic & PCB Editing Tools (40 MCP / 37 Direct API tools):**
+  - **Autorouter & Obstacle Avoidance:** `autoroute_nets` (built-in 2-layer A* grid router live over KiCad IPC, `Ctrl+Z` undoable) + `run_freerouting` (headless FreeRouting JAR bridge)
+  - **Schematic & Sync:** `get_schematic_summary`, `get_schematic_symbol_pins`, `search_kicad_libraries`, `add_schematic_symbol`, `update_symbol_property`, `add_schematic_wires`, `add_schematic_labels`, `add_schematic_junctions`, `add_schematic_no_connects`, `rename_schematic_label`, `delete_schematic_items`, `find_schematic_pcb_mismatches`, `render_schematic`, `run_erc`
+  - **PCB (Live KiCad IPC — `Ctrl+Z` undoable):** `get_board_summary`, `get_pcb_pads_and_nets`, `get_pcb_tracks_and_vias`, `get_pcb_design_rules`, `get_board_outline`, `set_board_outline`, `move_footprints`, `flip_footprints`, `add_pcb_tracks`, `add_pcb_vias`, `delete_pcb_tracks_and_vias`, `manage_pcb_zones`, `add_pcb_text`, `highlight_items`, `render_board`, `run_drc`
 - **Datasheet Gate & Safety:**
-  - Upload component PDF datasheets (parsed and cached locally to save tokens) and approve extracted pinout/rail/decoupling specs before edits.
+  - Upload or download (`fetch_datasheet_url`) component PDF datasheets (parsed and cached locally to save tokens) and approve extracted pinout/rail/decoupling specs before edits.
   - Automatic project checkpoints + 1-click rollback (`Checkpoints` tab), plus unsaved schematic `_autosave` guard.
   - Persistent local **Session History** (`History` tab) and **Active API** inspector button.
 

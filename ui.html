@@ -6,55 +6,237 @@
 <title>KiSpark</title>
 <style>
   :root {
-    --bg: #14161a; --panel: #1c1f26; --panel2: #242833; --border: #2f3542;
-    --text: #e6e9ef; --muted: #8c95a6; --accent: #3b82f6; --ok: #22c55e;
-    --warn: #f59e0b; --err: #ef4444;
+    --bg: #0f1117;
+    --surface: #161922;
+    --surface2: #1e222e;
+    --surface3: #262b3a;
+    --border: #2a3040;
+    --border-hi: #3d465e;
+    --text: #e8ecf4;
+    --muted: #8b95ab;
+    --accent: #60a5fa;
+    --accent-bg: rgba(96, 165, 250, 0.14);
+    --spark: #a78bfa;
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --warn: #fbbf24;
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.12);
+    --radius: 10px;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-  header { padding: 8px 10px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.55 "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+  }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--surface3); border-radius: 99px; }
+
+  /* Header */
+  header {
+    padding: 9px 12px 7px; background: var(--surface);
+    border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px;
+  }
   .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .brand { font-weight: 700; font-size: 13px; letter-spacing: .3px; color: #93c5fd; margin-right: auto; }
-  select, input, button, textarea { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
-  select, input { padding: 4px 7px; }
-  button { padding: 4px 9px; cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.danger { background: #7f1d1d; border-color: var(--err); color: #fecaca; }
-  button.small { font-size: 11px; padding: 3px 7px; }
-  .pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); }
-  .pill.ok { color: #86efac; border-color: #166534; }
-  .pill.err { color: #fca5a5; border-color: #991b1b; }
-  .tabs { display: flex; gap: 4px; background: var(--panel); padding: 4px 10px; border-bottom: 1px solid var(--border); }
-  .tab { font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; color: var(--muted); border: 1px solid transparent; }
-  .tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
-  main { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .brand {
+    font-weight: 700; font-size: 13.5px; letter-spacing: .2px; margin-right: auto;
+    background: linear-gradient(90deg, #60a5fa, #c084fc);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    display: flex; align-items: center; gap: 5px;
+  }
+  select, input, button, textarea {
+    background: var(--surface2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; font: inherit; outline: none;
+    transition: border-color .15s, background .15s;
+  }
+  select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+  select, input { padding: 4px 8px; font-size: 12px; }
+  button { padding: 4px 9px; cursor: pointer; font-size: 12px; }
+  button:hover { border-color: var(--border-hi); background: var(--surface3); }
+  button.primary {
+    background: linear-gradient(135deg, #3b82f6, #6366f1); border-color: transparent;
+    color: #fff; font-weight: 600;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: #7f1d1d; border-color: #dc2626; color: #fecaca; }
+  button.ok-btn { background: #065f46; border-color: #10b981; color: #d1fae5; font-weight: 600; }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 3px 6px; }
+  button.ghost:hover { color: var(--text); background: var(--surface2); }
+  button.small { font-size: 11px; padding: 3px 7px; border-radius: 6px; }
+
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 99px;
+    background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px;
+  }
+  .pill.ok { color: var(--ok); background: var(--ok-bg); border-color: rgba(52,211,153,.35); }
+  .pill.err { color: var(--err); background: var(--err-bg); border-color: rgba(248,113,113,.35); }
+
+  /* Tabs */
+  .tabs {
+    display: flex; gap: 2px; background: var(--surface);
+    padding: 4px 10px 0; border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    font-size: 12px; padding: 6px 10px; cursor: pointer; color: var(--muted);
+    border-bottom: 2px solid transparent; transition: color .15s, border-color .15s;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+
+  /* Main Panes */
+  main { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   .hidden { display: none !important; }
-  .msg { padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
-  .msg.user { background: #1e3a5f; align-self: flex-end; max-width: 90%; }
-  .msg.ai { background: var(--panel); border: 1px solid var(--border); }
-  .msg.err { background: #2c1518; border: 1px solid var(--err); color: #fecaca; }
-  .step { background: #181c24; border-left: 3px solid var(--accent); padding: 6px 8px; border-radius: 4px; font-size: 12px; }
-  .step.ok { border-left-color: var(--ok); }
-  .step summary { cursor: pointer; font-weight: 600; color: #bfdbfe; }
-  .step pre { margin: 5px 0 0; max-height: 160px; overflow: auto; font-size: 11px; color: #cbd5e1; white-space: pre-wrap; }
-  .status-bar { font-size: 11px; color: var(--muted); padding: 4px 10px; background: var(--panel); border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
-  footer { padding: 8px 10px; background: var(--panel); border-top: 1px solid var(--border); display: flex; gap: 6px; align-items: flex-end; }
-  textarea { flex: 1; resize: none; padding: 7px 9px; min-height: 40px; max-height: 120px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+
+  /* Empty welcome */
+  .welcome {
+    margin: auto 0; text-align: center; padding: 24px 14px; color: var(--muted);
+  }
+  .welcome h2 {
+    margin: 0 0 6px; font-size: 17px;
+    background: linear-gradient(90deg, #60a5fa, #c084fc);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 12px; }
+  .chip {
+    font-size: 11.5px; padding: 5px 10px; border-radius: 99px;
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text); cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); background: var(--accent-bg); }
+
+  /* Chat Messages */
+  .msg { padding: 10px 12px; border-radius: var(--radius); word-break: break-word; }
+  .msg.user {
+    background: linear-gradient(135deg, #1d3a6b, #233876);
+    border: 1px solid rgba(96,165,250,.28);
+    align-self: flex-end; max-width: 88%; white-space: pre-wrap;
+  }
+  .msg.ai {
+    background: var(--surface); border: 1px solid var(--border);
+    align-self: stretch;
+  }
+  .msg.err {
+    background: var(--err-bg); border: 1px solid rgba(248,113,113,.45);
+    color: #fecaca; white-space: pre-wrap; font-size: 12px;
+  }
+
+  /* Markdown inside AI messages */
+  .md h1, .md h2, .md h3 { margin: 10px 0 5px; line-height: 1.3; color: #f1f5f9; }
+  .md h1 { font-size: 15.5px; }
+  .md h2 { font-size: 14px; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+  .md h3 { font-size: 13px; color: #93c5fd; }
+  .md p { margin: 5px 0; }
+  .md ul, .md ol { margin: 5px 0; padding-left: 18px; }
+  .md li { margin: 2px 0; }
+  .md code {
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px;
+    background: var(--surface2); border: 1px solid var(--border);
+    padding: 1px 5px; border-radius: 4px; color: #93c5fd;
+  }
+  .md pre {
+    background: #0b0d12; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; overflow-x: auto; margin: 7px 0;
+  }
+  .md pre code { background: none; border: none; padding: 0; color: #e2e8f0; }
+  .md table { border-collapse: collapse; width: 100%; margin: 7px 0; font-size: 12px; }
+  .md th, .md td { border: 1px solid var(--border); padding: 4px 7px; text-align: left; }
+  .md th { background: var(--surface2); color: #cbd5e1; font-weight: 600; }
+  .md hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+  .md strong { color: #f8fafc; }
+
+  /* Gemini-style collapsible Thought & Steps drawer */
+  .thought-drawer {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); overflow: hidden;
+  }
+  .thought-drawer > summary {
+    list-style: none; cursor: pointer; padding: 7px 11px;
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted);
+    user-select: none;
+  }
+  .thought-drawer > summary::-webkit-details-marker { display: none; }
+  .thought-drawer > summary:hover { color: var(--text); background: var(--surface2); }
+  .thought-drawer[open] > summary { border-bottom: 1px solid var(--border); color: #c4b5fd; }
+  .spark-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--spark); flex-shrink: 0;
+  }
+  .thought-drawer.running .spark-dot {
+    animation: pulse 1.1s infinite ease-in-out;
+  }
+  @keyframes pulse { 0%,100%{opacity:.35;transform:scale(.85)} 50%{opacity:1;transform:scale(1.2)} }
+  .drawer-chevron { margin-left: auto; font-size: 11px; transition: transform .15s; }
+  .thought-drawer[open] .drawer-chevron { transform: rotate(90deg); }
+  .thought-body { padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; background: #12151d; }
+
+  .step-item {
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--accent); border-radius: 6px; font-size: 11.5px;
+  }
+  .step-item.think { border-left-color: var(--spark); }
+  .step-item.ok { border-left-color: var(--ok); }
+  .step-item > summary { cursor: pointer; padding: 5px 8px; color: #cbd5e1; font-weight: 500; }
+  .step-item pre {
+    margin: 0; padding: 6px 8px; border-top: 1px solid var(--border);
+    max-height: 170px; overflow: auto; font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px; color: #94a3b8; white-space: pre-wrap;
+  }
+
+  /* Inline rendered PCB/Schematic image */
+  .render-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 8px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .render-card img {
+    width: 100%; max-height: 260px; object-fit: contain; border-radius: 6px;
+    background: #0b0d12; cursor: zoom-in;
+  }
+  .render-cap { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+
+  /* Review Changes bar */
+  .review-bar {
+    background: rgba(52, 211, 153, 0.08); border: 1px solid rgba(52, 211, 153, 0.35);
+    border-radius: var(--radius); padding: 8px 10px;
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .review-bar .info { flex: 1; min-width: 160px; font-size: 12px; }
+  .review-bar .tools-list { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* Cards & Status */
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  }
   .muted { color: var(--muted); font-size: 12px; }
+  .status-bar {
+    font-size: 11px; color: var(--muted); padding: 5px 11px; background: var(--surface);
+    border-top: 1px solid var(--border); display: flex; align-items: center; gap: 7px;
+  }
+  footer {
+    padding: 8px 10px; background: var(--surface); border-top: 1px solid var(--border);
+    display: flex; gap: 6px; align-items: flex-end;
+  }
+  textarea { flex: 1; resize: none; padding: 8px 10px; min-height: 40px; max-height: 120px; line-height: 1.4; }
+
+  /* Lightbox */
+  .lightbox {
+    position: fixed; inset: 0; background: rgba(0,0,0,.85);
+    display: flex; align-items: center; justify-content: center; z-index: 999; padding: 16px;
+  }
+  .lightbox img { max-width: 96%; max-height: 92%; border-radius: 8px; box-shadow: 0 12px 40px #000; }
 </style>
 </head>
 <body>
 <header>
   <div class="row">
-    <span class="brand">KiSpark</span>
+    <span class="brand">✦ KiSpark</span>
     <span id="projBadge" class="pill">No board</span>
-    <button class="small" onclick="runCheck('erc')">ERC</button>
-    <button class="small" onclick="runCheck('drc')">DRC</button>
-    <button class="small" onclick="showActiveApi()" title="Check active provider &amp; API">Active API</button>
-    <button class="small" onclick="newChat()">New</button>
-    <button class="small" onclick="openTab('settings')">API</button>
+    <button class="small" onclick="runCheck('erc')" title="Run Schematic ERC">ERC</button>
+    <button class="small" onclick="runCheck('drc')" title="Run PCB DRC">DRC</button>
+    <button class="small" onclick="runSyncCheck()" title="Check Schematic <-> PCB sync">Sync</button>
+    <button class="small" onclick="quickRender()" title="Render PCB 3D preview">Render</button>
+    <button class="small" onclick="showActiveApi()" title="Inspect active provider &amp; API">API Info</button>
+    <button class="small" onclick="newChat()" title="Start new chat">New</button>
   </div>
   <div class="row">
     <select id="backendSel" onchange="onBackendChange()">
@@ -68,7 +250,7 @@
 </header>
 
 <div class="tabs">
-  <div id="t-chat" class="tab active" onclick="openTab('chat')">Chat &amp; Steps</div>
+  <div id="t-chat" class="tab active" onclick="openTab('chat')">Chat</div>
   <div id="t-hist" class="tab" onclick="openTab('hist')">History</div>
   <div id="t-ds" class="tab" onclick="openTab('ds')">Datasheets</div>
   <div id="t-cp" class="tab" onclick="openTab('cp')">Checkpoints</div>
@@ -90,7 +272,7 @@
 <main id="pane-ds" class="hidden">
   <div class="card">
     <strong>Upload Component Datasheet (PDF)</strong>
-    <div class="muted">PDF is parsed &amp; cached locally so the AI checks pinout, rails, and decoupling caps without burning quota.</div>
+    <div class="muted">PDF is parsed &amp; cached locally so KiSpark verifies pinouts, rails, and decoupling caps without burning quota.</div>
     <div class="row">
       <input type="file" id="pdfInput" accept=".pdf" />
       <button class="primary small" onclick="uploadPdf()">Upload</button>
@@ -120,7 +302,7 @@
     <label class="muted">Base URL</label>
     <input id="apiBaseUrl" placeholder="https://api.tokenfactory.nebius.com/v1" />
     <label class="muted">Default Model ID (auto-populated from /v1/models after saving key)</label>
-    <input id="apiModel" placeholder="Qwen/Qwen2.5-72B-Instruct or meta-llama/Llama-3.3-70B-Instruct" />
+    <input id="apiModel" placeholder="Qwen/Qwen2.5-72B-Instruct" />
     <label class="muted">API Key</label>
     <input id="apiKey" type="password" placeholder="Paste your Nebius / API key (leave blank to keep saved)" />
     <div class="row">
@@ -137,10 +319,14 @@
 </div>
 
 <footer>
-  <textarea id="promptBox" rows="2" placeholder="Ask KiSpark (e.g. Check datasheet pinout, run ERC, optimize placement)..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg();}"></textarea>
+  <textarea id="promptBox" rows="2" placeholder="Ask KiSpark (autoroute nets, check datasheet, sync schematic, render board)..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg();}"></textarea>
   <button id="sendBtn" class="primary" onclick="sendMsg()">Send</button>
   <button id="stopBtn" class="danger hidden" onclick="stopRun()">Stop</button>
 </footer>
+
+<div id="lightbox" class="lightbox hidden" onclick="this.classList.add('hidden')">
+  <img id="lightboxImg" src="" alt="Board Preview" />
+</div>
 
 <script>
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
@@ -150,6 +336,89 @@ let ACTIVE_RUN = null;
 function api(path, opts = {}) {
   const headers = Object.assign({ "X-KiSpark-Token": TOKEN }, opts.headers || {});
   return fetch(path, Object.assign({}, opts, { headers }));
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function renderMarkdown(raw) {
+  let s = escHtml(raw || "");
+  const codeBlocks = [];
+  s = s.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code>${code.trimEnd()}</code></pre>`);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  // Tables
+  s = s.replace(/(^|\n)(\|.+\|\n\|[-:| ]+\|\n(?:\|.+\|\n?)*)/g, (_, pre, tbl) => {
+    const rows = tbl.trim().split("\n").map(r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim()));
+    if (rows.length < 2) return pre + tbl;
+    let html = "<table><thead><tr>" + rows[0].map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+    for (let i = 2; i < rows.length; i++) {
+      html += "<tr>" + rows[i].map(c => `<td>${c}</td>`).join("") + "</tr>";
+    }
+    html += "</tbody></table>";
+    return pre + html;
+  });
+
+  // Headings & HR
+  s = s.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  s = s.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  s = s.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+  s = s.replace(/^---$/gm, "<hr>");
+
+  // Lists
+  s = s.replace(/(?:^|\n)((?:[-*] .+(?:\n|$))+)/g, (_, blk) => {
+    const items = blk.trim().split("\n").map(l => `<li>${l.replace(/^[-*] /, "")}</li>`).join("");
+    return `\n<ul>${items}</ul>\n`;
+  });
+  s = s.replace(/(?:^|\n)((?:\d+\. .+(?:\n|$))+)/g, (_, blk) => {
+    const items = blk.trim().split("\n").map(l => `<li>${l.replace(/^\d+\. /, "")}</li>`).join("");
+    return `\n<ol>${items}</ol>\n`;
+  });
+
+  // Inline formatting
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+
+  // Paragraphs
+  s = s.split(/\n{2,}/).map(p => {
+    const t = p.trim();
+    if (!t || /^<(h[1-3]|ul|ol|table|pre|hr)|^@@CODEBLOCK_/.test(t)) return t;
+    return `<p>${t.replace(/\n/g, "<br>")}</p>`;
+  }).join("\n");
+
+  codeBlocks.forEach((cb, i) => { s = s.replace(`@@CODEBLOCK_${i}@@`, cb); });
+  return s;
+}
+
+function showWelcomeIfEmpty() {
+  const pane = document.getElementById("pane-chat");
+  if (pane.children.length) return;
+  const w = document.createElement("div");
+  w.className = "welcome";
+  w.innerHTML = `
+    <h2>✦ KiSpark Engineering Copilot</h2>
+    <div class="muted">Datasheet-first Schematic &amp; PCB assistant with live A* autorouting, vision render, and safe checkpoints.</div>
+    <div class="chips">
+      <div class="chip" onclick="quickPrompt('Kiểm tra hiện trạng board, độ rộng dây gốc và chạy DRC')">Inspect board &amp; DRC</div>
+      <div class="chip" onclick="quickPrompt('Kiểm tra đồng bộ giữa Schematic và PCB hiện tại')">Check Sch ↔ PCB Sync</div>
+      <div class="chip" onclick="quickPrompt('Render ảnh PCB mặt trên và đánh giá bố cục linh kiện')">Render &amp; Visual Review</div>
+    </div>`;
+  pane.appendChild(w);
+}
+
+function clearWelcome() {
+  const w = document.querySelector("#pane-chat .welcome");
+  if (w) w.remove();
+}
+
+function quickPrompt(txt) {
+  document.getElementById("promptBox").value = txt;
+  sendMsg();
 }
 
 function openTab(name) {
@@ -219,6 +488,7 @@ function onBackendChange() {
     opt.value = "";
     opt.textContent = `${b} CLI not found`;
     sel.appendChild(opt);
+    updateActiveBadge();
     return;
   }
   if (!models.length) {
@@ -226,6 +496,7 @@ function onBackendChange() {
     opt.value = "";
     opt.textContent = "default";
     sel.appendChild(opt);
+    updateActiveBadge();
     return;
   }
   for (const m of models) {
@@ -280,32 +551,134 @@ function updateActiveBadge() {
 
 function showActiveApi() {
   openTab("chat");
+  clearWelcome();
   const a = getActiveInfo();
-  appendStep(`Active API: ${a.provider} (${a.backend})`, a, a.ready);
+  const d = createThoughtDrawer(`Active API: ${a.provider} (${a.backend})`, false);
+  addDrawerStep(d, "Active Connection Details", a, a.ready ? "ok" : "");
+  d.open = true;
 }
 
-function appendMsg(cls, text) {
-  const el = document.createElement("div");
-  el.className = "msg " + cls;
-  el.textContent = text;
+function scrollChat() {
   const pane = document.getElementById("pane-chat");
-  pane.appendChild(el);
   pane.scrollTop = pane.scrollHeight;
+}
+
+function appendMsg(cls, text, isMarkdown = false) {
+  clearWelcome();
+  const el = document.createElement("div");
+  el.className = "msg " + cls + (isMarkdown ? " md" : "");
+  if (isMarkdown) el.innerHTML = renderMarkdown(text);
+  else el.textContent = text;
+  document.getElementById("pane-chat").appendChild(el);
+  scrollChat();
   return el;
 }
 
-function appendStep(title, body, ok = false) {
+function createThoughtDrawer(label = "Thinking...", running = true) {
+  clearWelcome();
   const det = document.createElement("details");
-  det.className = "step" + (ok ? " ok" : "");
+  det.className = "thought-drawer" + (running ? " running" : "");
+  if (running) det.open = true;
+  det.dataset.steps = "0";
+  det.dataset.thoughts = "0";
+  det.innerHTML = `
+    <summary>
+      <span class="spark-dot"></span>
+      <span class="drawer-title">${escHtml(label)}</span>
+      <span class="drawer-chevron">▸</span>
+    </summary>
+    <div class="thought-body"></div>`;
+  document.getElementById("pane-chat").appendChild(det);
+  scrollChat();
+  return det;
+}
+
+function updateDrawerLabel(det, finished = false) {
+  const steps = parseInt(det.dataset.steps || "0", 10);
+  const thoughts = parseInt(det.dataset.thoughts || "0", 10);
+  const titleEl = det.querySelector(".drawer-title");
+  if (!titleEl) return;
+  if (finished) {
+    det.classList.remove("running");
+    det.open = false; // Auto-collapse like Gemini!
+    const parts = [];
+    if (thoughts) parts.push("Thought");
+    if (steps) parts.push(`ran ${steps} tool step${steps > 1 ? "s" : ""}`);
+    titleEl.textContent = parts.length ? parts.join(" & ") : "Completed";
+  } else {
+    titleEl.textContent = steps ? `Working... (${steps} tool step${steps > 1 ? "s" : ""})` : "Thinking...";
+  }
+}
+
+function addDrawerStep(det, title, body, cls = "") {
+  const bodyEl = det.querySelector(".thought-body");
+  const item = document.createElement("details");
+  item.className = "step-item" + (cls ? " " + cls : "");
   const sum = document.createElement("summary");
   sum.textContent = title;
   const pre = document.createElement("pre");
   pre.textContent = typeof body === "string" ? body : JSON.stringify(body, null, 2);
-  det.appendChild(sum);
-  det.appendChild(pre);
-  const pane = document.getElementById("pane-chat");
-  pane.appendChild(det);
-  pane.scrollTop = pane.scrollHeight;
+  item.appendChild(sum);
+  item.appendChild(pre);
+  bodyEl.appendChild(item);
+  scrollChat();
+}
+
+function appendRenderImage(url, caption) {
+  clearWelcome();
+  const fullUrl = url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
+  const card = document.createElement("div");
+  card.className = "render-card";
+  card.innerHTML = `
+    <img src="${fullUrl}" alt="${escHtml(caption)}" onclick="openLightbox('${fullUrl}')" />
+    <div class="render-cap"><span>${escHtml(caption)}</span><span>Click to zoom</span></div>`;
+  document.getElementById("pane-chat").appendChild(card);
+  scrollChat();
+}
+
+function openLightbox(src) {
+  document.getElementById("lightboxImg").src = src;
+  document.getElementById("lightbox").classList.remove("hidden");
+}
+
+function appendReviewBar(checkpointId, changes) {
+  clearWelcome();
+  const bar = document.createElement("div");
+  bar.className = "review-bar";
+  const uniq = [...new Set(changes || [])];
+  bar.innerHTML = `
+    <div class="info">
+      <strong>Review Changes (${changes.length} edit${changes.length > 1 ? "s" : ""})</strong>
+      <div class="tools-list">${escHtml(uniq.join(", "))}</div>
+    </div>`;
+  const acc = document.createElement("button");
+  acc.className = "ok-btn small";
+  acc.textContent = "✓ Accept";
+  acc.onclick = () => {
+    bar.innerHTML = `<div class="info"><strong>✓ Accepted</strong> <span class="muted">(${escHtml(uniq.join(", "))})</span></div>`;
+  };
+  const rej = document.createElement("button");
+  rej.className = "danger small";
+  rej.textContent = "↺ Rollback";
+  rej.onclick = async () => {
+    if (!checkpointId) {
+      alert("Use Ctrl+Z in KiCad PCB Editor to undo live RAM changes.");
+      return;
+    }
+    const r = await api("/api/rollback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ checkpoint_id: checkpointId }),
+    });
+    const d = await r.json();
+    bar.innerHTML = d.ok
+      ? `<div class="info"><strong>↺ Rolled back</strong> <span class="muted">(${escHtml((d.restored || []).join(", "))} — reload in KiCad if open)</span></div>`
+      : `<div class="info"><strong>Rollback error:</strong> ${escHtml(d.error)}</div>`;
+  };
+  bar.appendChild(acc);
+  bar.appendChild(rej);
+  document.getElementById("pane-chat").appendChild(bar);
+  scrollChat();
 }
 
 async function sendMsg() {
@@ -322,7 +695,15 @@ async function sendMsg() {
   document.getElementById("stopBtn").classList.remove("hidden");
   document.getElementById("statusText").textContent = `Running ${backend}...`;
 
+  let drawer = null;
   let aiEl = null;
+  let rawAiText = "";
+
+  function ensureDrawer() {
+    if (!drawer) drawer = createThoughtDrawer("Thinking...", true);
+    return drawer;
+  }
+
   try {
     const resp = await api("/api/chat", {
       method: "POST",
@@ -343,14 +724,33 @@ async function sendMsg() {
         if (!line.startsWith("data:")) continue;
         const ev = JSON.parse(line.slice(5).trim());
         if (ev.type === "run_id") ACTIVE_RUN = ev.id;
-        else if (ev.type === "status") document.getElementById("statusText").textContent = ev.text;
-        else if (ev.type === "thinking") appendStep("Thinking", ev.text);
-        else if (ev.type === "tool_call") appendStep("Tool → " + ev.name, ev.args);
-        else if (ev.type === "tool_result") appendStep("Result ← " + ev.name, ev.output, true);
-        else if (ev.type === "text") {
-          if (!aiEl) aiEl = appendMsg("ai", "");
-          aiEl.textContent += ev.text;
-          document.getElementById("pane-chat").scrollTop = document.getElementById("pane-chat").scrollHeight;
+        else if (ev.type === "status") {
+          document.getElementById("statusText").textContent = ev.text;
+        } else if (ev.type === "thinking") {
+          const d = ensureDrawer();
+          d.dataset.thoughts = String(parseInt(d.dataset.thoughts || "0", 10) + 1);
+          addDrawerStep(d, "Thought process", ev.text, "think");
+          updateDrawerLabel(d, false);
+        } else if (ev.type === "tool_call") {
+          const d = ensureDrawer();
+          d.dataset.steps = String(parseInt(d.dataset.steps || "0", 10) + 1);
+          addDrawerStep(d, "Tool → " + ev.name, ev.args);
+          updateDrawerLabel(d, false);
+        } else if (ev.type === "tool_result") {
+          const d = ensureDrawer();
+          addDrawerStep(d, "Result ← " + ev.name, ev.output, "ok");
+        } else if (ev.type === "image") {
+          appendRenderImage(ev.url, ev.caption || "Board render");
+        } else if (ev.type === "review") {
+          appendReviewBar(ev.checkpoint_id, ev.changes || []);
+        } else if (ev.type === "text") {
+          if (drawer && drawer.classList.contains("running")) {
+            updateDrawerLabel(drawer, true); // Auto-collapse drawer as soon as reply streams!
+          }
+          rawAiText += ev.text;
+          if (!aiEl) aiEl = appendMsg("ai", "", true);
+          aiEl.innerHTML = renderMarkdown(rawAiText);
+          scrollChat();
         } else if (ev.type === "error") {
           appendMsg("err", ev.text);
         }
@@ -359,6 +759,9 @@ async function sendMsg() {
   } catch (e) {
     appendMsg("err", "Connection error: " + e);
   } finally {
+    if (drawer && drawer.classList.contains("running")) {
+      updateDrawerLabel(drawer, true);
+    }
     ACTIVE_RUN = null;
     document.getElementById("sendBtn").classList.remove("hidden");
     document.getElementById("stopBtn").classList.add("hidden");
@@ -378,6 +781,55 @@ async function stopRun() {
 async function newChat() {
   await api("/api/reset", { method: "POST" });
   document.getElementById("pane-chat").innerHTML = "";
+  showWelcomeIfEmpty();
+}
+
+async function runCheck(kind) {
+  document.getElementById("statusText").textContent = `Running ${kind.toUpperCase()}...`;
+  const r = await api("/api/" + kind, { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) {
+    appendMsg("err", `${kind.toUpperCase()}: ${d.error}`);
+  } else {
+    const ok = d.errors === 0 && (d.unconnected_count || 0) === 0;
+    const badge = document.getElementById("checkBadge");
+    badge.className = "pill " + (ok ? "ok" : "err");
+    badge.textContent = `${kind.toUpperCase()}: ${d.errors} err / ${d.warnings} warn`;
+    const dr = createThoughtDrawer(`${kind.toUpperCase()}: ${d.errors} errors, ${d.warnings} warnings`, false);
+    addDrawerStep(dr, `${kind.toUpperCase()} Report`, d, ok ? "ok" : "");
+    dr.open = !ok;
+  }
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function runSyncCheck() {
+  document.getElementById("statusText").textContent = "Checking Schematic ↔ PCB sync...";
+  const r = await api("/api/sync-check", { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) {
+    appendMsg("err", "Sync Check: " + d.error);
+  } else {
+    const dr = createThoughtDrawer(d.in_sync ? "Schematic ↔ PCB: In Sync ✓" : "Schematic ↔ PCB: Mismatches found", false);
+    addDrawerStep(dr, "Sync Diff", d, d.in_sync ? "ok" : "");
+    dr.open = !d.in_sync;
+  }
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function quickRender() {
+  document.getElementById("statusText").textContent = "Rendering PCB 3D view...";
+  const r = await api("/api/render", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ side: "top" }),
+  });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) appendMsg("err", "Render: " + d.error);
+  else appendRenderImage(d.url, `PCB Top View (${d.size_kb} KB)`);
+  document.getElementById("statusText").textContent = "Ready";
 }
 
 async function loadSessions() {
@@ -431,13 +883,34 @@ async function openSession(sid) {
   const sess = d.session;
   const pane = document.getElementById("pane-chat");
   pane.innerHTML = "";
+  let drawer = null;
   for (const ev of (sess.events || [])) {
-    if (ev.type === "user") appendMsg("user", ev.text || "");
-    else if (ev.type === "text") appendMsg("ai", ev.text || "");
-    else if (ev.type === "error") appendMsg("err", ev.text || "");
-    else if (ev.type === "tool_call") appendStep("Tool → " + ev.name, ev.args);
-    else if (ev.type === "tool_result") appendStep("Result ← " + ev.name, ev.output, true);
+    if (ev.type === "user") {
+      if (drawer) { updateDrawerLabel(drawer, true); drawer = null; }
+      appendMsg("user", ev.text || "");
+    } else if (ev.type === "thinking") {
+      if (!drawer) drawer = createThoughtDrawer("Thought", false);
+      drawer.dataset.thoughts = String(parseInt(drawer.dataset.thoughts || "0", 10) + 1);
+      addDrawerStep(drawer, "Thought process", ev.text || "", "think");
+    } else if (ev.type === "tool_call") {
+      if (!drawer) drawer = createThoughtDrawer("Steps", false);
+      drawer.dataset.steps = String(parseInt(drawer.dataset.steps || "0", 10) + 1);
+      addDrawerStep(drawer, "Tool → " + ev.name, ev.args);
+    } else if (ev.type === "tool_result") {
+      if (!drawer) drawer = createThoughtDrawer("Steps", false);
+      addDrawerStep(drawer, "Result ← " + ev.name, ev.output, "ok");
+    } else if (ev.type === "image") {
+      appendRenderImage(ev.url, ev.caption || "Board render");
+    } else if (ev.type === "review") {
+      appendReviewBar(ev.checkpoint_id, ev.changes || []);
+    } else if (ev.type === "text") {
+      if (drawer) { updateDrawerLabel(drawer, true); drawer = null; }
+      appendMsg("ai", ev.text || "", true);
+    } else if (ev.type === "error") {
+      appendMsg("err", ev.text || "");
+    }
   }
+  if (drawer) updateDrawerLabel(drawer, true);
   if (sess.backend) {
     document.getElementById("backendSel").value = sess.backend;
     onBackendChange();
@@ -446,6 +919,7 @@ async function openSession(sid) {
       updateActiveBadge();
     }
   }
+  showWelcomeIfEmpty();
   openTab("chat");
 }
 
@@ -454,23 +928,7 @@ async function restoreLatestSession() {
   const d = await r.json();
   const list = d.sessions || [];
   if (list.length) await openSession(list[0].id);
-}
-
-async function runCheck(kind) {
-  document.getElementById("statusText").textContent = `Running ${kind.toUpperCase()}...`;
-  const r = await api("/api/" + kind, { method: "POST" });
-  const d = await r.json();
-  openTab("chat");
-  if (!d.ok) {
-    appendMsg("err", `${kind.toUpperCase()}: ${d.error}`);
-  } else {
-    const ok = d.errors === 0 && (d.unconnected_count || 0) === 0;
-    const badge = document.getElementById("checkBadge");
-    badge.className = "pill " + (ok ? "ok" : "err");
-    badge.textContent = `${kind.toUpperCase()}: ${d.errors} err / ${d.warnings} warn`;
-    appendStep(`${kind.toUpperCase()} Result (${d.errors} errors, ${d.warnings} warnings)`, d, ok);
-  }
-  document.getElementById("statusText").textContent = "Ready";
+  else showWelcomeIfEmpty();
 }
 
 async function loadCheckpoints() {
@@ -484,7 +942,7 @@ async function loadCheckpoints() {
     const row = document.createElement("div");
     row.className = "row";
     row.style.justifyContent = "space-between";
-    row.innerHTML = `<div><strong>${cp.label}</strong><div class="muted">${cp.created_at} (${(cp.files||[]).length} files)</div></div>`;
+    row.innerHTML = `<div><strong>${escHtml(cp.label)}</strong><div class="muted">${escHtml(cp.created_at)} (${(cp.files||[]).length} files)</div></div>`;
     const btn = document.createElement("button");
     btn.className = "small";
     btn.textContent = "Restore";
@@ -525,7 +983,7 @@ async function loadDatasheets() {
     const row = document.createElement("div");
     row.className = "row";
     row.style.justifyContent = "space-between";
-    row.innerHTML = `<div><strong>${sp.part_name}</strong> <span class="pill ${sp.approved ? 'ok' : ''}">${sp.approved ? 'Approved' : 'Pending'}</span></div>`;
+    row.innerHTML = `<div><strong>${escHtml(sp.part_name)}</strong> <span class="pill ${sp.approved ? 'ok' : ''}">${sp.approved ? 'Approved' : 'Pending'}</span></div>`;
     const btn = document.createElement("button");
     btn.className = "small";
     btn.textContent = sp.approved ? "Unapprove" : "Approve";

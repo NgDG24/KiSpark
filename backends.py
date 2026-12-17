@@ -811,6 +811,98 @@ DIRECT_TOOLS_SCHEMA = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_datasheet_url",
+            "description": "Download a PDF datasheet from URL into <project>/datasheets/ and extract text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "url": {"type": "string"},
+                    "filename": {"type": "string"},
+                },
+                "required": ["project_dir", "url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_schematic_pcb_mismatches",
+            "description": "Compare schematic symbols against live KiCad PCB footprints (missing, extra, value drift).",
+            "parameters": {
+                "type": "object",
+                "properties": {"sch_path": {"type": "string"}},
+                "required": ["sch_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_board",
+            "description": "Render PCB to a PNG image via kicad-cli pcb render for visual inspection.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pcb_path": {"type": "string"},
+                    "side": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                },
+                "required": ["pcb_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_schematic",
+            "description": "Export schematic to SVG via kicad-cli sch export svg for visual inspection.",
+            "parameters": {
+                "type": "object",
+                "properties": {"sch_path": {"type": "string"}},
+                "required": ["sch_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "autoroute_nets",
+            "description": "Obstacle-aware 2-layer A* grid autorouter live over KiCad 10 IPC (Ctrl+Z undoable).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "net_names": {"type": "array", "items": {"type": "string"}},
+                    "width_mm": {"type": "number"},
+                    "clearance_mm": {"type": "number"},
+                    "grid_mm": {"type": "number"},
+                    "via_diameter_mm": {"type": "number"},
+                    "via_drill_mm": {"type": "number"},
+                    "allow_bcu": {"type": "boolean"},
+                },
+                "required": ["net_names"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_freerouting",
+            "description": "Run installed FreeRouting JAR headlessly on a Specctra .dsn file to generate .ses.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string"},
+                    "max_passes": {"type": "integer"},
+                },
+                "required": ["dsn_path"],
+            },
+        },
+    },
 ]
 
 _TOOL_DISPATCH = {
@@ -866,6 +958,24 @@ _TOOL_DISPATCH = {
         a["text"], a["x_mm"], a["y_mm"],
         layer=a.get("layer", "F.Silkscreen"), size_mm=a.get("size_mm", 1.0), angle_deg=a.get("angle_deg", 0.0),
     ),
+    "fetch_datasheet_url": lambda a: kt.fetch_datasheet_url(
+        a["project_dir"], a["url"], filename=a.get("filename", ""),
+    ),
+    "find_schematic_pcb_mismatches": lambda a: kt.find_schematic_pcb_mismatches(a["sch_path"]),
+    "render_board": lambda a: kt.render_board(
+        a["pcb_path"], side=a.get("side", "top"), width=a.get("width", 1200), height=a.get("height", 800),
+    ),
+    "render_schematic": lambda a: kt.render_schematic(a["sch_path"]),
+    "autoroute_nets": lambda a: kt.autoroute_nets(
+        net_names=a["net_names"],
+        width_mm=a.get("width_mm", 0.25),
+        clearance_mm=a.get("clearance_mm", 0.2),
+        grid_mm=a.get("grid_mm", 0.25),
+        via_diameter_mm=a.get("via_diameter_mm", 0.6),
+        via_drill_mm=a.get("via_drill_mm", 0.3),
+        allow_bcu=a.get("allow_bcu", True),
+    ),
+    "run_freerouting": lambda a: kt.run_freerouting(a["dsn_path"], max_passes=a.get("max_passes", 10)),
 }
 
 

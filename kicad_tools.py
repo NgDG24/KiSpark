@@ -6,7 +6,9 @@ checkpoint/rollback, live KiCad IPC edits, and kicad-cli ERC/DRC verification.
 
 from __future__ import annotations
 
+import heapq
 import json
+import math
 import os
 import re
 import shutil
@@ -1333,3 +1335,468 @@ def audit_against_datasheets(project_dir: str, sch_path: str = "") -> dict[str, 
             "notes": spec.get("notes", ""),
         })
     return {"ok": True, "checked_parts": len(findings), "findings": findings}
+
+
+# ---------------------------------------------------------------------------
+# Datasheet Auto-Download, Schematic <-> PCB Sync, Vision Render & Autorouter
+# ---------------------------------------------------------------------------
+
+def fetch_datasheet_url(project_dir: str, url: str, filename: str = "") -> dict[str, Any]:
+    """Download a PDF datasheet from URL into <project>/datasheets/ (max 25MB) and cache text."""
+    import requests
+    if not url.lower().startswith(("http://", "https://")):
+        return {"ok": False, "error": "URL must start with http:// or https://"}
+    pdir = Path(project_dir)
+    if not pdir.is_dir():
+        return {"ok": False, "error": f"Project directory not found: {project_dir}"}
+
+    ds_dir = pdir / "datasheets"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    if not filename:
+        tail = url.split("?")[0].rstrip("/").split("/")[-1]
+        filename = tail if tail.lower().endswith(".pdf") else "datasheet.pdf"
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(filename).name)
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+
+    try:
+        resp = requests.get(url, timeout=30, stream=True, headers={"User-Agent": "KiSpark/1.0"})
+        if resp.status_code >= 400:
+            return {"ok": False, "error": f"HTTP {resp.status_code} downloading datasheet."}
+        chunks = []
+        total = 0
+        for ch in resp.iter_content(65536):
+            total += len(ch)
+            if total > 25 * 1024 * 1024:
+                return {"ok": False, "error": "Datasheet exceeds 25 MB safety cap."}
+            chunks.append(ch)
+        raw = b"".join(chunks)
+        if not raw.startswith(b"%PDF"):
+            return {"ok": False, "error": "Downloaded file is not a valid PDF (missing %PDF header)."}
+        dest = ds_dir / safe_name
+        dest.write_bytes(raw)
+        ext = extract_datasheet(str(dest), "", 3000)
+        return {
+            "ok": True,
+            "path": str(dest),
+            "filename": safe_name,
+            "size_kb": round(len(raw) / 1024, 1),
+            "pages": ext.get("pages", 0),
+            "excerpt": ext.get("excerpt", "")[:1500],
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def find_schematic_pcb_mismatches(sch_path: str) -> dict[str, Any]:
+    """Compare schematic symbols against live KiCad PCB footprints (missing, extra, value/footprint drift)."""
+    sch = get_schematic_summary(sch_path)
+    if not sch.get("ok"):
+        return sch
+    pcb = get_board_summary()
+    if not pcb.get("ok"):
+        return pcb
+
+    sch_map = {s["ref"]: s for s in sch.get("symbols", [])}
+    pcb_map = {f["ref"]: f for f in pcb.get("footprints", [])}
+
+    missing_on_pcb = [
+        {"ref": r, "value": sch_map[r]["value"], "footprint": sch_map[r]["footprint"]}
+        for r in sorted(set(sch_map) - set(pcb_map))
+    ]
+    extra_on_pcb = [
+        {"ref": r, "value": pcb_map[r]["value"]}
+        for r in sorted(set(pcb_map) - set(sch_map))
+    ]
+    value_mismatches = []
+    for r in sorted(set(sch_map) & set(pcb_map)):
+        sv = (sch_map[r].get("value") or "").strip()
+        pv = (pcb_map[r].get("value") or "").strip()
+        if sv and pv and sv != pv:
+            value_mismatches.append({"ref": r, "schematic_value": sv, "pcb_value": pv})
+
+    in_sync = not (missing_on_pcb or extra_on_pcb or value_mismatches)
+    return {
+        "ok": True,
+        "in_sync": in_sync,
+        "schematic_count": len(sch_map),
+        "pcb_count": len(pcb_map),
+        "missing_on_pcb": missing_on_pcb,
+        "extra_on_pcb": extra_on_pcb,
+        "value_mismatches": value_mismatches,
+        "action_hint": (
+            "Schematic and PCB are in sync."
+            if in_sync
+            else "If missing_on_pcb is non-empty, press F8 (Update PCB from Schematic) in KiCad PCB Editor after saving schematic."
+        ),
+    }
+
+
+def render_board(pcb_path: str, side: str = "top", width: int = 1200, height: int = 800) -> dict[str, Any]:
+    """Render PCB to a PNG image via kicad-cli pcb render for visual inspection."""
+    cli = find_kicad_cli()
+    if not cli:
+        return {"ok": False, "error": "kicad-cli not found."}
+    p = Path(pcb_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"PCB not found: {pcb_path}"}
+    if side not in ("top", "bottom", "left", "right", "front", "back"):
+        side = "top"
+
+    rdir = _forge_dir(str(p.parent)) / "renders"
+    rdir.mkdir(parents=True, exist_ok=True)
+    fname = f"pcb_{side}_{int(time.time())}.png"
+    out_png = rdir / fname
+    proc = subprocess.run(
+        [
+            cli, "pcb", "render",
+            "--side", side,
+            "--width", str(max(320, min(int(width), 2400))),
+            "--height", str(max(240, min(int(height), 1800))),
+            "--background", "opaque",
+            "--quality", "basic",
+            "--output", str(out_png),
+            str(p),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if not out_png.is_file():
+        return {"ok": False, "error": proc.stderr or proc.stdout or f"pcb render exited {proc.returncode}"}
+    return {
+        "ok": True,
+        "side": side,
+        "file": str(out_png),
+        "image_name": fname,
+        "size_kb": round(out_png.stat().st_size / 1024, 1),
+    }
+
+
+def render_schematic(sch_path: str) -> dict[str, Any]:
+    """Export schematic to SVG via kicad-cli sch export svg for visual inspection."""
+    cli = find_kicad_cli()
+    if not cli:
+        return {"ok": False, "error": "kicad-cli not found."}
+    p = Path(sch_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Schematic not found: {sch_path}"}
+
+    rdir = _forge_dir(str(p.parent)) / "renders"
+    rdir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [cli, "sch", "export", "svg", "--output", str(rdir), str(p)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    svgs = sorted(rdir.glob("*.svg"), key=lambda x: x.stat().st_mtime, reverse=True)
+    if not svgs:
+        return {"ok": False, "error": proc.stderr or proc.stdout or f"sch export svg exited {proc.returncode}"}
+    out_svg = svgs[0]
+    return {
+        "ok": True,
+        "file": str(out_svg),
+        "image_name": out_svg.name,
+        "size_kb": round(out_svg.stat().st_size / 1024, 1),
+    }
+
+
+def _find_freerouting_jar() -> str | None:
+    docs = Path.home() / "Documents" / "KiCad"
+    for ver in ("10.0", "9.0"):
+        jdir = docs / ver / "3rdparty" / "plugins" / "app_freerouting_kicad-plugin" / "jar"
+        if jdir.is_dir():
+            jars = sorted(jdir.glob("freerouting*.jar"), reverse=True)
+            if jars:
+                return str(jars[0])
+    return None
+
+
+def autoroute_nets(
+    net_names: list[str],
+    width_mm: float = 0.25,
+    clearance_mm: float = 0.2,
+    grid_mm: float = 0.25,
+    via_diameter_mm: float = 0.6,
+    via_drill_mm: float = 0.3,
+    allow_bcu: bool = True,
+) -> dict[str, Any]:
+    """Obstacle-aware 2-layer A* grid autorouter live over KiCad 10 IPC (Ctrl+Z undoable).
+
+    Avoids other-net pads, tracks, and vias; routes on F.Cu (and B.Cu with auto-vias if allow_bcu=True).
+    """
+    try:
+        from kipy.board_types import Track, Via
+        from kipy.geometry import Vector2
+
+        if not net_names:
+            return {"ok": False, "error": "Provide at least one net name in net_names."}
+
+        _, board = _connect_board()
+        fcu = board.get_layer_by_name("F.Cu")
+        bcu = board.get_layer_by_name("B.Cu")
+        nets_by_name = {n.name: n for n in board.get_nets()}
+
+        # Collect all pads grouped by net
+        pads_by_net: dict[str, list[tuple[float, float]]] = {}
+        all_pads: list[tuple[str, float, float]] = []
+        for fp in board.get_footprints():
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                x, y = pad.position.x / 1e6, pad.position.y / 1e6
+                all_pads.append((nname, x, y))
+                if nname:
+                    pads_by_net.setdefault(nname, []).append((x, y))
+
+        if not all_pads:
+            return {"ok": False, "error": "No pads found on board."}
+
+        # Bounding box with 3mm margin
+        xs = [p[1] for p in all_pads]
+        ys = [p[2] for p in all_pads]
+        min_x, max_x = min(xs) - 3.0, max(xs) + 3.0
+        min_y, max_y = min(ys) - 3.0, max(ys) + 3.0
+        grid = max(0.1, min(float(grid_mm), 1.0))
+        gx_max = int(math.ceil((max_x - min_x) / grid)) + 1
+        gy_max = int(math.ceil((max_y - min_y) / grid)) + 1
+        if gx_max * gy_max > 250000:
+            grid = max(grid, math.sqrt((max_x - min_x) * (max_y - min_y) / 180000))
+            gx_max = int(math.ceil((max_x - min_x) / grid)) + 1
+            gy_max = int(math.ceil((max_y - min_y) / grid)) + 1
+
+        def to_g(x: float, y: float) -> tuple[int, int]:
+            return (int(round((x - min_x) / grid)), int(round((y - min_y) / grid)))
+
+        def to_mm(ix: int, iy: int) -> tuple[float, float]:
+            return (round(min_x + ix * grid, 3), round(min_y + iy * grid, 3))
+
+        existing_tracks = [
+            (
+                t.net.name if getattr(t, "net", None) else "",
+                0 if t.layer == fcu else (1 if t.layer == bcu else -1),
+                t.start.x / 1e6, t.start.y / 1e6, t.end.x / 1e6, t.end.y / 1e6, t.width / 1e6,
+            )
+            for t in board.get_tracks()
+        ]
+        existing_vias = [
+            (v.net.name if getattr(v, "net", None) else "", v.position.x / 1e6, v.position.y / 1e6, v.diameter / 1e6)
+            for v in board.get_vias()
+        ]
+
+        keepout_r = max(1, int(math.ceil((clearance_mm + width_mm * 0.5 + 0.35) / grid)))
+
+        def mark_disk(blocked: set[tuple[int, int, int]], cx: int, cy: int, rad: int, layer_idx: int) -> None:
+            r2 = rad * rad
+            for dx in range(-rad, rad + 1):
+                for dy in range(-rad, rad + 1):
+                    if dx * dx + dy * dy <= r2:
+                        blocked.add((cx + dx, cy + dy, layer_idx))
+
+        def mark_seg(blocked: set[tuple[int, int, int]], x1: float, y1: float, x2: float, y2: float, rad: int, lidx: int) -> None:
+            dist = math.hypot(x2 - x1, y2 - y1)
+            steps = max(1, int(math.ceil(dist / (grid * 0.7))))
+            for s in range(steps + 1):
+                t = s / steps
+                ix, iy = to_g(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+                mark_disk(blocked, ix, iy, rad, lidx)
+
+        created_tracks: list[Any] = []
+        created_vias: list[Any] = []
+        routed_nets: list[str] = []
+        failed_nets: list[str] = []
+        newly_added_segs: list[tuple[str, int, float, float, float, float, float]] = []
+
+        dirs = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+        layers_allowed = [0, 1] if allow_bcu else [0]
+
+        for nname in net_names:
+            pts = pads_by_net.get(nname) or []
+            net_obj = nets_by_name.get(nname)
+            if len(pts) < 2 or not net_obj:
+                failed_nets.append(f"{nname} (<2 pads or unknown net)")
+                continue
+
+            # Build obstacle map for all OTHER nets
+            blocked: set[tuple[int, int, int]] = set()
+            for pn, px, py in all_pads:
+                if pn == nname:
+                    continue
+                gx, gy = to_g(px, py)
+                for lidx in layers_allowed:
+                    mark_disk(blocked, gx, gy, keepout_r, lidx)
+            for tn, tl, x1, y1, x2, y2, tw in existing_tracks + newly_added_segs:
+                if tn == nname or tl not in layers_allowed:
+                    continue
+                rad = max(1, int(math.ceil((clearance_mm + (width_mm + tw) * 0.5) / grid)))
+                mark_seg(blocked, x1, y1, x2, y2, rad, tl)
+            for vn, vx, vy, vd in existing_vias:
+                if vn == nname:
+                    continue
+                gx, gy = to_g(vx, vy)
+                rad = max(1, int(math.ceil((clearance_mm + (width_mm + vd) * 0.5) / grid)))
+                for lidx in layers_allowed:
+                    mark_disk(blocked, gx, gy, rad, lidx)
+
+            # Minimum Spanning Tree (Prim) over net pads
+            remaining = list(range(1, len(pts)))
+            connected = [0]
+            pairs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            while remaining:
+                best = None
+                for ci in connected:
+                    for ri in remaining:
+                        d = math.hypot(pts[ci][0] - pts[ri][0], pts[ci][1] - pts[ri][1])
+                        if best is None or d < best[0]:
+                            best = (d, ci, ri)
+                assert best is not None
+                pairs.append((pts[best[1]], pts[best[2]]))
+                connected.append(best[2])
+                remaining.remove(best[2])
+
+            net_ok = True
+            for p_start, p_end in pairs:
+                sg = to_g(*p_start)
+                eg = to_g(*p_end)
+                # Ensure start/end cells are traversable
+                for lidx in layers_allowed:
+                    blocked.discard((sg[0], sg[1], lidx))
+                    blocked.discard((eg[0], eg[1], lidx))
+
+                start_state = (sg[0], sg[1], 0)
+                pq: list[tuple[float, float, int, int, int]] = [(0.0, 0.0, sg[0], sg[1], 0)]
+                g_cost: dict[tuple[int, int, int], float] = {start_state: 0.0}
+                parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+                found_end = None
+                expansions = 0
+
+                while pq and expansions < 45000:
+                    _, cur_g, cx, cy, cl = heapq.heappop(pq)
+                    if (cx, cy) == eg:
+                        found_end = (cx, cy, cl)
+                        break
+                    if cur_g > g_cost.get((cx, cy, cl), 1e18):
+                        continue
+                    expansions += 1
+
+                    for dx, dy, step_c in dirs:
+                        nx, ny = cx + dx, cy + dy
+                        if nx < 0 or ny < 0 or nx > gx_max or ny > gy_max:
+                            continue
+                        ns = (nx, ny, cl)
+                        if ns in blocked and (nx, ny) != eg:
+                            continue
+                        ng = cur_g + step_c + (0.15 if cl == 1 else 0.0)
+                        if ng < g_cost.get(ns, 1e18):
+                            g_cost[ns] = ng
+                            parent[ns] = (cx, cy, cl)
+                            h = math.hypot(eg[0] - nx, eg[1] - ny)
+                            heapq.heappush(pq, (ng + h * 1.15, ng, nx, ny, cl))
+
+                    if allow_bcu:
+                        nl = 1 - cl
+                        ns = (cx, cy, nl)
+                        if ns not in blocked:
+                            ng = cur_g + 6.0  # via penalty
+                            if ng < g_cost.get(ns, 1e18):
+                                g_cost[ns] = ng
+                                parent[ns] = (cx, cy, cl)
+                                h = math.hypot(eg[0] - cx, eg[1] - cy)
+                                heapq.heappush(pq, (ng + h * 1.15, ng, cx, cy, nl))
+
+                if not found_end:
+                    net_ok = False
+                    continue
+
+                # Reconstruct & simplify collinear segments
+                raw_path = []
+                cur = found_end
+                while cur in parent:
+                    raw_path.append(cur)
+                    cur = parent[cur]
+                raw_path.append(start_state)
+                raw_path.reverse()
+
+                simplified = [raw_path[0]]
+                for k in range(1, len(raw_path) - 1):
+                    px0, py0, pl0 = simplified[-1]
+                    px1, py1, pl1 = raw_path[k]
+                    px2, py2, pl2 = raw_path[k + 1]
+                    if pl0 == pl1 == pl2 and (px1 - px0) * (py2 - py1) == (py1 - py0) * (px2 - px1):
+                        continue
+                    simplified.append(raw_path[k])
+                simplified.append(raw_path[-1])
+
+                w_nm = int(round(width_mm * 1e6))
+                for k in range(len(simplified) - 1):
+                    x1, y1, l1 = simplified[k]
+                    x2, y2, l2 = simplified[k + 1]
+                    mx1, my1 = p_start if k == 0 else to_mm(x1, y1)
+                    mx2, my2 = p_end if (k + 1) == len(simplified) - 1 else to_mm(x2, y2)
+                    if l1 != l2:
+                        v = Via()
+                        v.position = Vector2.from_xy(int(round(mx1 * 1e6)), int(round(my1 * 1e6)))
+                        v.diameter = int(round(via_diameter_mm * 1e6))
+                        v.drill_diameter = int(round(via_drill_mm * 1e6))
+                        v.net = net_obj
+                        created_vias.append(v)
+                    else:
+                        if abs(mx1 - mx2) < 1e-4 and abs(my1 - my2) < 1e-4:
+                            continue
+                        t = Track()
+                        t.start = Vector2.from_xy(int(round(mx1 * 1e6)), int(round(my1 * 1e6)))
+                        t.end = Vector2.from_xy(int(round(mx2 * 1e6)), int(round(my2 * 1e6)))
+                        t.width = w_nm
+                        t.layer = fcu if l1 == 0 else bcu
+                        t.net = net_obj
+                        created_tracks.append(t)
+                        newly_added_segs.append((nname, l1, mx1, my1, mx2, my2, width_mm))
+
+            if net_ok:
+                routed_nets.append(nname)
+            else:
+                failed_nets.append(nname)
+
+        if created_tracks or created_vias:
+            commit = board.begin_commit()
+            board.create_items(created_tracks + created_vias)
+            board.push_commit(commit, f"KiSpark: A* autoroute {len(routed_nets)} net(s)")
+
+        return {
+            "ok": True,
+            "routed_nets": routed_nets,
+            "failed_nets": failed_nets,
+            "segments_added": len(created_tracks),
+            "vias_added": len(created_vias),
+            "grid_mm": round(grid, 3),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def run_freerouting(dsn_path: str, max_passes: int = 10) -> dict[str, Any]:
+    """Run installed FreeRouting JAR headlessly on a Spectra .dsn file to produce a .ses routed session."""
+    jar = _find_freerouting_jar()
+    java = shutil.which("java")
+    if not jar:
+        return {"ok": False, "error": "FreeRouting JAR not found in KiCad 3rdparty plugins."}
+    if not java:
+        return {"ok": False, "error": "Java runtime not found in PATH."}
+    p = Path(dsn_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"DSN file not found: {dsn_path}. Export via File -> Export -> Specctra DSN in KiCad."}
+
+    ses_path = p.with_suffix(".ses")
+    proc = subprocess.run(
+        [java, "-jar", jar, "-de", str(p), "-do", str(ses_path), "-mp", str(max(1, min(int(max_passes), 50)))],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if not ses_path.is_file():
+        return {"ok": False, "error": (proc.stderr or proc.stdout or f"FreeRouting exited {proc.returncode}")[-800:]}
+    return {
+        "ok": True,
+        "ses_path": str(ses_path),
+        "note": "Import routed session in KiCad PCB Editor via File -> Import -> Specctra Session (.ses).",
+    }

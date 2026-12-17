@@ -252,5 +252,57 @@ def audit_against_datasheets(project_dir: str, sch_path: str = "") -> dict[str, 
     return kt.audit_against_datasheets(project_dir, sch_path=sch_path)
 
 
+@mcp.tool()
+def fetch_datasheet_url(project_dir: str, url: str, filename: str = "") -> dict[str, Any]:
+    """Download a PDF datasheet from URL into <project>/datasheets/ and cache extracted text."""
+    return kt.fetch_datasheet_url(project_dir, url, filename=filename)
+
+
+@mcp.tool()
+def find_schematic_pcb_mismatches(sch_path: str) -> dict[str, Any]:
+    """Compare schematic symbols against live KiCad PCB footprints (missing, extra, value drift)."""
+    return kt.find_schematic_pcb_mismatches(sch_path)
+
+
+@mcp.tool()
+def render_board(pcb_path: str, side: str = "top", width: int = 1200, height: int = 800) -> dict[str, Any]:
+    """Render PCB to a PNG image via kicad-cli pcb render for visual inspection."""
+    return kt.render_board(pcb_path, side=side, width=width, height=height)
+
+
+@mcp.tool()
+def render_schematic(sch_path: str) -> dict[str, Any]:
+    """Export schematic to SVG via kicad-cli sch export svg for visual inspection."""
+    return kt.render_schematic(sch_path)
+
+
+@mcp.tool()
+def autoroute_nets(
+    net_names: list[str],
+    width_mm: float = 0.25,
+    clearance_mm: float = 0.2,
+    grid_mm: float = 0.25,
+    via_diameter_mm: float = 0.6,
+    via_drill_mm: float = 0.3,
+    allow_bcu: bool = True,
+) -> dict[str, Any]:
+    """Obstacle-aware 2-layer A* grid autorouter live over KiCad 10 IPC (Ctrl+Z undoable)."""
+    return kt.autoroute_nets(
+        net_names=net_names,
+        width_mm=width_mm,
+        clearance_mm=clearance_mm,
+        grid_mm=grid_mm,
+        via_diameter_mm=via_diameter_mm,
+        via_drill_mm=via_drill_mm,
+        allow_bcu=allow_bcu,
+    )
+
+
+@mcp.tool()
+def run_freerouting(dsn_path: str, max_passes: int = 10) -> dict[str, Any]:
+    """Run installed FreeRouting JAR headlessly on a Specctra .dsn file to generate .ses."""
+    return kt.run_freerouting(dsn_path, max_passes=max_passes)
+
+
 if __name__ == "__main__":
     mcp.run()

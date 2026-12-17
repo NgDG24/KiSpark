@@ -15,7 +15,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 import backends
@@ -226,6 +226,15 @@ async def set_context(request: Request):
     return JSONResponse({"ok": True, "context": _context})
 
 
+MUTATING_TOOLS = {
+    "move_footprints", "add_pcb_tracks", "add_pcb_vias", "delete_pcb_tracks_and_vias",
+    "set_board_outline", "flip_footprints", "manage_pcb_zones", "add_pcb_text",
+    "autoroute_nets", "update_symbol_property", "add_schematic_symbol",
+    "add_schematic_wires", "add_schematic_labels", "rename_schematic_label",
+    "delete_schematic_items", "add_schematic_junctions", "add_schematic_no_connects",
+}
+
+
 async def chat_stream(request: Request):
     global _current_session
     body = await request.json()
@@ -253,49 +262,90 @@ async def chat_stream(request: Request):
     _save_session(sess)
 
     run_id = uuid.uuid4().hex[:12]
+    pre_cp_id = ""
+    if _context.get("project_dir"):
+        cp_res = await asyncio.to_thread(kt.create_checkpoint, _context["project_dir"], f"turn_{run_id[:6]}")
+        if cp_res.get("ok"):
+            pre_cp_id = cp_res["checkpoint"]["id"]
 
     async def event_gen():
         yield f"data: {json.dumps({'type': 'run_id', 'id': run_id, 'session_id': sess['id']})}\n\n"
         text_acc: list[str] = []
+        mutated_tools: list[str] = []
+
+        def _check_extra_events(ev: dict[str, Any]) -> list[dict[str, Any]]:
+            extras: list[dict[str, Any]] = []
+            et = ev.get("type")
+            if et == "tool_call":
+                raw_name = str(ev.get("name") or "")
+                short = raw_name.split("__")[-1].split(".")[-1]
+                if short in MUTATING_TOOLS:
+                    mutated_tools.append(short)
+            elif et == "tool_result":
+                out_str = str(ev.get("output") or "")
+                if '"image_name"' in out_str:
+                    try:
+                        parsed = json.loads(out_str)
+                        iname = parsed.get("image_name")
+                        if iname:
+                            img_ev = {
+                                "type": "image",
+                                "url": f"/api/renders/{iname}",
+                                "caption": f"Rendered {parsed.get('side', 'view')} ({iname})",
+                            }
+                            sess["events"].append(img_ev)
+                            extras.append(img_ev)
+                    except Exception:
+                        pass
+            return extras
+
         try:
             if backend == "opencode":
                 sid = _cli_sessions.get("opencode")
-                async for ev in backends.stream_opencode(prompt, model, _context, sid, _active_procs, run_id):
-                    if ev.get("type") == "session" and ev.get("id"):
-                        _cli_sessions["opencode"] = ev["id"]
-                    elif ev.get("type") == "text":
-                        text_acc.append(ev.get("text", ""))
-                    elif ev.get("type") in ("tool_call", "tool_result", "error"):
-                        sess["events"].append(ev)
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                stream = backends.stream_opencode(prompt, model, _context, sid, _active_procs, run_id)
             elif backend == "agy":
                 sid = _cli_sessions.get("agy")
-                async for ev in backends.stream_agy(prompt, model, _context, sid, _active_procs, run_id):
-                    if ev.get("type") == "session" and ev.get("id"):
-                        _cli_sessions["agy"] = ev["id"]
-                    elif ev.get("type") == "text":
-                        text_acc.append(ev.get("text", ""))
-                    elif ev.get("type") in ("tool_call", "tool_result", "error"):
-                        sess["events"].append(ev)
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                stream = backends.stream_agy(prompt, model, _context, sid, _active_procs, run_id)
             elif backend == "direct_api":
                 settings = _load_settings().get("direct_api") or {}
                 if model:
                     settings = {**settings, "model": model}
                 _direct_history.append({"role": "user", "content": prompt})
-                async for ev in backends.stream_direct_api(_direct_history, settings, _context):
-                    if ev.get("type") == "text":
-                        text_acc.append(ev.get("text", ""))
-                    elif ev.get("type") in ("tool_call", "tool_result", "error"):
-                        sess["events"].append(ev)
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                if text_acc:
-                    _direct_history.append({"role": "assistant", "content": "".join(text_acc)})
+                stream = backends.stream_direct_api(_direct_history, settings, _context)
             else:
                 err_ev = {"type": "error", "text": f"Unknown backend: {backend}"}
                 sess["events"].append(err_ev)
                 yield f"data: {json.dumps(err_ev)}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
+            async for ev in stream:
+                et = ev.get("type")
+                if et == "session" and ev.get("id"):
+                    _cli_sessions[backend] = ev["id"]
+                elif et == "text":
+                    text_acc.append(ev.get("text", ""))
+                elif et in ("thinking", "tool_call", "tool_result", "error"):
+                    sess["events"].append(ev)
+
+                if et == "done":
+                    if mutated_tools:
+                        rev_ev = {
+                            "type": "review",
+                            "checkpoint_id": pre_cp_id,
+                            "changes": mutated_tools,
+                        }
+                        sess["events"].append(rev_ev)
+                        yield f"data: {json.dumps(rev_ev, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    continue
+
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                for ex in _check_extra_events(ev):
+                    yield f"data: {json.dumps(ex, ensure_ascii=False)}\n\n"
+
+            if backend == "direct_api" and text_acc:
+                _direct_history.append({"role": "assistant", "content": "".join(text_acc)})
         except Exception as e:
             err_ev = {"type": "error", "text": str(e)}
             sess["events"].append(err_ev)
@@ -377,6 +427,37 @@ async def api_drc(_request: Request):
     if not pcb:
         return JSONResponse({"ok": False, "error": "No PCB open. Open a .kicad_pcb first."})
     res = await asyncio.to_thread(kt.run_drc, pcb)
+    return JSONResponse(res)
+
+
+async def api_render_quick(request: Request):
+    body = await request.json() if request.method == "POST" else {}
+    side = str(body.get("side") or "top")
+    pcb = _context.get("pcb_path")
+    if not pcb:
+        return JSONResponse({"ok": False, "error": "No PCB open. Open a .kicad_pcb first."})
+    res = await asyncio.to_thread(kt.render_board, pcb, side)
+    if res.get("ok"):
+        res["url"] = f"/api/renders/{res['image_name']}"
+    return JSONResponse(res)
+
+
+async def api_get_render(request: Request):
+    proj = _context.get("project_dir")
+    if not proj:
+        return JSONResponse({"error": "No project open"}, status_code=404)
+    safe_name = Path(request.path_params["fname"]).name
+    rpath = Path(proj) / ".kispark" / "renders" / safe_name
+    if not rpath.is_file():
+        return JSONResponse({"error": "Render not found"}, status_code=404)
+    return FileResponse(str(rpath))
+
+
+async def api_sync_check(_request: Request):
+    sch = _context.get("sch_path")
+    if not sch:
+        return JSONResponse({"ok": False, "error": "No schematic found in project."})
+    res = await asyncio.to_thread(kt.find_schematic_pcb_mismatches, sch)
     return JSONResponse(res)
 
 
@@ -481,6 +562,9 @@ routes = [
     Route("/api/sessions/{sid}", api_delete_session, methods=["DELETE"]),
     Route("/api/erc", api_erc, methods=["POST"]),
     Route("/api/drc", api_drc, methods=["POST"]),
+    Route("/api/render", api_render_quick, methods=["POST"]),
+    Route("/api/renders/{fname}", api_get_render, methods=["GET"]),
+    Route("/api/sync-check", api_sync_check, methods=["POST"]),
     Route("/api/checkpoints", api_checkpoints, methods=["GET"]),
     Route("/api/checkpoints", api_create_checkpoint, methods=["POST"]),
     Route("/api/rollback", api_rollback, methods=["POST"]),
