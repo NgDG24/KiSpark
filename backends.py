@@ -1161,6 +1161,283 @@ _TOOL_DISPATCH = {
     ),
 }
 
+# ---------------------------------------------------------------------------
+# Speed Pack: 10 Consolidated Lean Tools (~75% fewer schema tokens),
+# History Compaction, and Parallel Read-Only Tool Execution
+# ---------------------------------------------------------------------------
+
+def _dispatch_datasheet(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "list")
+    if act == "list":
+        return kt.list_datasheets(a.get("project_dir", ""))
+    if act == "extract":
+        return kt.extract_datasheet(a["pdf_path"], a.get("query", ""), a.get("max_chars", 12000))
+    if act == "fetch_url":
+        return kt.fetch_datasheet_url(a["project_dir"], a["url"], a.get("filename", ""))
+    if act == "get_specs":
+        return kt.get_datasheet_specs(a["project_dir"])
+    if act == "save_spec":
+        return kt.save_datasheet_spec(a["project_dir"], a["part_name"], a["spec"])
+    if act == "audit":
+        return kt.audit_against_datasheets(a["project_dir"], a.get("sch_path", ""))
+    return {"ok": False, "error": f"Unknown datasheet action: {act}"}
+
+
+def _dispatch_checkpoint(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "create")
+    if act == "create":
+        return kt.create_checkpoint(a["project_dir"], a.get("label", "ai_edit"))
+    if act == "list":
+        return kt.list_checkpoints(a["project_dir"])
+    if act == "rollback":
+        return kt.rollback_checkpoint(a["project_dir"], a["checkpoint_id"])
+    return {"ok": False, "error": f"Unknown checkpoint action: {act}"}
+
+
+def _dispatch_sch_inspect(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "summary")
+    if act == "summary":
+        return kt.get_schematic_summary(a["sch_path"])
+    if act == "symbol_pins":
+        return kt.get_schematic_symbol_pins(a["lib_id"])
+    if act == "search_libs":
+        return kt.search_kicad_libraries(a["query"], a.get("kind", "both"), a.get("limit", 25))
+    if act == "erc":
+        return kt.run_erc(a["sch_path"])
+    if act == "sync_check":
+        return kt.find_schematic_pcb_mismatches(a["sch_path"])
+    if act == "render":
+        return kt.render_schematic(a["sch_path"])
+    return {"ok": False, "error": f"Unknown schematic_inspect action: {act}"}
+
+
+def _dispatch_sch_edit(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "")
+    if act == "add_symbol":
+        return kt.add_schematic_symbol(
+            a["sch_path"], a["lib_id"], a["reference"], a["value"], a["x_mm"], a["y_mm"],
+            footprint=a.get("footprint", ""), angle=a.get("angle", 0.0),
+        )
+    if act == "update_prop":
+        return kt.update_symbol_property(a["sch_path"], a["reference"], a["property_name"], a["new_value"])
+    if act == "add_wires":
+        return kt.add_schematic_wires(a["sch_path"], a["wires"])
+    if act == "add_labels":
+        return kt.add_schematic_labels(a["sch_path"], a["labels"])
+    if act == "add_junctions":
+        return kt.add_schematic_junctions(a["sch_path"], a["points"])
+    if act == "add_no_connects":
+        return kt.add_schematic_no_connects(a["sch_path"], a["points"])
+    if act == "rename_label":
+        return kt.rename_schematic_label(a["sch_path"], a["old_name"], a["new_name"])
+    if act == "delete":
+        return kt.delete_schematic_items(a["sch_path"], references=a.get("references"), labels=a.get("labels"))
+    return {"ok": False, "error": f"Unknown schematic_edit action: {act}"}
+
+
+def _dispatch_pcb_inspect(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "summary")
+    if act == "summary":
+        return kt.get_board_summary()
+    if act == "pads_nets":
+        return kt.get_pcb_pads_and_nets(refs=a.get("refs"), net_name=a.get("net_name", ""))
+    if act == "tracks_vias":
+        return kt.get_pcb_tracks_and_vias(net_name=a.get("net_name", ""), layer=a.get("layer", ""), limit=a.get("limit", 300))
+    if act == "design_rules":
+        return kt.get_pcb_design_rules()
+    if act == "outline":
+        return kt.get_board_outline()
+    if act == "collisions":
+        return kt.check_placement_collisions(min_gap_mm=a.get("min_gap_mm", 0.25))
+    if act == "wirelength":
+        return kt.measure_nets_and_wirelength(net_names=a.get("net_names"))
+    if act == "drc":
+        return kt.run_drc(a["pcb_path"])
+    if act == "render":
+        return kt.render_board(a["pcb_path"], side=a.get("side", "top"), width=a.get("width", 1200), height=a.get("height", 800))
+    if act == "highlight":
+        return kt.highlight_items(a.get("refs") or [])
+    return {"ok": False, "error": f"Unknown pcb_inspect action: {act}"}
+
+
+def _dispatch_pcb_place(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "move")
+    if act == "move":
+        return kt.move_footprints(a["moves"], allow_overlap=a.get("allow_overlap", False), min_gap_mm=a.get("min_gap_mm", 0.3))
+    if act == "flip":
+        return kt.flip_footprints(a["refs"])
+    if act == "auto_place":
+        return kt.auto_place_by_connectivity(anchor_refs=a.get("anchor_refs"), min_gap_mm=a.get("min_gap_mm", 0.5))
+    if act == "legalize":
+        return kt.legalize_placement(min_gap_mm=a.get("min_gap_mm", 0.4), locked_refs=a.get("locked_refs"))
+    if act == "optimize_rotations":
+        return kt.optimize_placement_rotations(refs=a.get("refs"), min_gap_mm=a.get("min_gap_mm", 0.3))
+    return {"ok": False, "error": f"Unknown pcb_place action: {act}"}
+
+
+def _dispatch_pcb_route(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "freerouting")
+    if act == "freerouting":
+        return kt.autoroute_board_freerouting(a["pcb_path"], max_passes=a.get("max_passes", 10))
+    if act == "astar_nets":
+        return kt.autoroute_nets(
+            net_names=a["net_names"], width_mm=a.get("width_mm", 0.25), clearance_mm=a.get("clearance_mm", 0.2),
+            grid_mm=a.get("grid_mm", 0.25), via_diameter_mm=a.get("via_diameter_mm", 0.6),
+            via_drill_mm=a.get("via_drill_mm", 0.3), allow_bcu=a.get("allow_bcu", True),
+        )
+    if act == "add_tracks":
+        return kt.add_pcb_tracks(a["tracks"])
+    if act == "add_vias":
+        return kt.add_pcb_vias(a["vias"])
+    if act == "delete_tracks":
+        return kt.delete_pcb_tracks_and_vias(net_names=a.get("net_names"), layer=a.get("layer", ""), delete_all=a.get("delete_all", False))
+    if act == "match_length":
+        return kt.match_trace_lengths(a["net_a"], a["net_b"], max_skew_mm=a.get("max_skew_mm", 0.25), max_amp_mm=a.get("max_amp_mm", 0.8))
+    if act == "freerouting_dsn":
+        return kt.run_freerouting(a["dsn_path"], max_passes=a.get("max_passes", 10))
+    return {"ok": False, "error": f"Unknown pcb_route action: {act}"}
+
+
+def _dispatch_pcb_board(a: dict[str, Any]) -> dict[str, Any]:
+    act = a.get("action", "zones")
+    if act == "set_outline":
+        return kt.set_board_outline(a["min_x_mm"], a["min_y_mm"], a["max_x_mm"], a["max_y_mm"], line_width_mm=a.get("line_width_mm", 0.1))
+    if act == "zones":
+        return kt.manage_pcb_zones(
+            action=a.get("zone_action", "list"), net_name=a.get("net_name", "GND"), layer=a.get("layer", "B.Cu"),
+            points=a.get("points"), clearance_mm=a.get("clearance_mm", 0.2), min_thickness_mm=a.get("min_thickness_mm", 0.2),
+        )
+    if act == "add_text":
+        return kt.add_pcb_text(a["text"], a["x_mm"], a["y_mm"], layer=a.get("layer", "F.Silkscreen"), size_mm=a.get("size_mm", 1.0), angle_deg=a.get("angle_deg", 0.0))
+    return {"ok": False, "error": f"Unknown pcb_board action: {act}"}
+
+
+_TOOL_DISPATCH.update({
+    "datasheet": _dispatch_datasheet,
+    "checkpoint": _dispatch_checkpoint,
+    "schematic_inspect": _dispatch_sch_inspect,
+    "schematic_edit": _dispatch_sch_edit,
+    "pcb_inspect": _dispatch_pcb_inspect,
+    "pcb_place": _dispatch_pcb_place,
+    "pcb_route": _dispatch_pcb_route,
+    "pcb_board": _dispatch_pcb_board,
+})
+
+LEAN_TOOLS_SCHEMA = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_project_snapshot",
+            "description": "ONE-SHOT fast reader: returns board footprints+sizes, original trace widths, outline, design rules, schematic+notes, and PDFs in 1 call.",
+            "parameters": {"type": "object", "properties": {"project_dir": {"type": "string"}, "sch_path": {"type": "string"}, "pcb_path": {"type": "string"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_board_quality",
+            "description": "6-point PASS/FAIL sign-off gate: ERC, DRC, Sch<->PCB sync, placement collisions/bounds, 90-deg bends, Kelvin/diff pair skew.",
+            "parameters": {"type": "object", "properties": {"project_dir": {"type": "string"}, "sch_path": {"type": "string"}, "pcb_path": {"type": "string"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "datasheet",
+            "description": "Datasheet ops. action='list'(project_dir) | 'extract'(pdf_path,query) | 'fetch_url'(project_dir,url) | 'get_specs'(project_dir) | 'save_spec'(project_dir,part_name,spec) | 'audit'(project_dir,sch_path).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "project_dir": {"type": "string"}, "pdf_path": {"type": "string"}, "query": {"type": "string"}, "url": {"type": "string"}, "part_name": {"type": "string"}, "spec": {"type": "object"}, "sch_path": {"type": "string"}}, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "checkpoint",
+            "description": "Backup checkpoints. action='create'(project_dir,label) | 'list'(project_dir) | 'rollback'(project_dir,checkpoint_id).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "project_dir": {"type": "string"}, "label": {"type": "string"}, "checkpoint_id": {"type": "string"}}, "required": ["action", "project_dir"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schematic_inspect",
+            "description": "Read/check schematic. action='summary'(sch_path) | 'symbol_pins'(lib_id) | 'search_libs'(query,kind) | 'erc'(sch_path) | 'sync_check'(sch_path) | 'render'(sch_path).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "sch_path": {"type": "string"}, "lib_id": {"type": "string"}, "query": {"type": "string"}, "kind": {"type": "string"}}, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schematic_edit",
+            "description": "Edit .kicad_sch safely (auto-checkpoint). action='add_symbol'(sch_path,lib_id,reference,value,x_mm,y_mm,footprint) | 'update_prop'(sch_path,reference,property_name,new_value) | 'add_wires'(sch_path,wires) | 'add_labels'(sch_path,labels) | 'add_junctions'(sch_path,points) | 'add_no_connects'(sch_path,points) | 'rename_label'(sch_path,old_name,new_name) | 'delete'(sch_path,references,labels).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "sch_path": {"type": "string"}, "lib_id": {"type": "string"}, "reference": {"type": "string"}, "value": {"type": "string"}, "x_mm": {"type": "number"}, "y_mm": {"type": "number"}, "footprint": {"type": "string"}, "property_name": {"type": "string"}, "new_value": {"type": "string"}, "wires": {"type": "array", "items": {"type": "object"}}, "labels": {"type": "array", "items": {"type": "object"}}, "points": {"type": "array", "items": {"type": "object"}}, "old_name": {"type": "string"}, "new_name": {"type": "string"}, "references": {"type": "array", "items": {"type": "string"}}}, "required": ["action", "sch_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pcb_inspect",
+            "description": "Read/check live PCB. action='summary' | 'pads_nets'(refs,net_name) | 'tracks_vias'(net_name,layer) | 'design_rules' | 'outline' | 'collisions'(min_gap_mm) | 'wirelength'(net_names) | 'drc'(pcb_path) | 'render'(pcb_path,side) | 'highlight'(refs).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "net_name": {"type": "string"}, "net_names": {"type": "array", "items": {"type": "string"}}, "layer": {"type": "string"}, "pcb_path": {"type": "string"}, "side": {"type": "string"}, "min_gap_mm": {"type": "number"}}, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pcb_place",
+            "description": "Place/move footprints live (Ctrl+Z undoable, collision-guarded). action='move'(moves,min_gap_mm,allow_overlap) | 'flip'(refs) | 'auto_place'(anchor_refs,min_gap_mm) | 'legalize'(min_gap_mm,locked_refs) | 'optimize_rotations'(refs,min_gap_mm).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "moves": {"type": "array", "items": {"type": "object"}}, "refs": {"type": "array", "items": {"type": "string"}}, "anchor_refs": {"type": "array", "items": {"type": "string"}}, "locked_refs": {"type": "array", "items": {"type": "string"}}, "min_gap_mm": {"type": "number"}, "allow_overlap": {"type": "boolean"}}, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pcb_route",
+            "description": "Route & length-match live PCB. action='freerouting'(pcb_path,max_passes) | 'astar_nets'(net_names,width_mm,clearance_mm,grid_mm,allow_bcu) | 'add_tracks'(tracks) | 'add_vias'(vias) | 'delete_tracks'(net_names,layer,delete_all) | 'match_length'(net_a,net_b,max_skew_mm,max_amp_mm).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "pcb_path": {"type": "string"}, "max_passes": {"type": "integer"}, "net_names": {"type": "array", "items": {"type": "string"}}, "width_mm": {"type": "number"}, "clearance_mm": {"type": "number"}, "grid_mm": {"type": "number"}, "allow_bcu": {"type": "boolean"}, "tracks": {"type": "array", "items": {"type": "object"}}, "vias": {"type": "array", "items": {"type": "object"}}, "layer": {"type": "string"}, "delete_all": {"type": "boolean"}, "net_a": {"type": "string"}, "net_b": {"type": "string"}, "max_skew_mm": {"type": "number"}, "max_amp_mm": {"type": "number"}}, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pcb_board",
+            "description": "Board outline, zones & text live. action='set_outline'(min_x_mm,min_y_mm,max_x_mm,max_y_mm) | 'zones'(zone_action='list'|'add'|'delete'|'refill',net_name,layer,points) | 'add_text'(text,x_mm,y_mm,layer,size_mm).",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "min_x_mm": {"type": "number"}, "min_y_mm": {"type": "number"}, "max_x_mm": {"type": "number"}, "max_y_mm": {"type": "number"}, "zone_action": {"type": "string"}, "net_name": {"type": "string"}, "layer": {"type": "string"}, "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "text": {"type": "string"}, "x_mm": {"type": "number"}, "y_mm": {"type": "number"}, "size_mm": {"type": "number"}}, "required": ["action"]},
+        },
+    },
+]
+
+_READ_ONLY_TOOL_NAMES = {
+    "inspect_project_snapshot", "verify_board_quality", "schematic_inspect", "pcb_inspect",
+    "get_board_summary", "get_schematic_summary", "list_datasheets", "extract_datasheet",
+    "get_datasheet_specs", "get_pcb_pads_and_nets", "get_pcb_tracks_and_vias",
+    "get_pcb_design_rules", "get_board_outline", "check_placement_collisions",
+    "measure_nets_and_wirelength", "run_erc", "run_drc", "find_schematic_pcb_mismatches",
+}
+
+
+def _compact_convo(convo: list[dict[str, Any]], keep_tail: int = 6, max_old_chars: int = 450) -> list[dict[str, Any]]:
+    """Compact large historical tool outputs beyond the last `keep_tail` messages to save tokens & latency."""
+    cutoff = max(1, len(convo) - keep_tail)
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(convo):
+        if idx < cutoff and msg.get("role") == "tool":
+            raw = str(msg.get("content") or "")
+            if len(raw) > max_old_chars:
+                summary: dict[str, Any] = {"compacted": True}
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k in ("ok", "verdict", "error", "errors", "warnings", "moved_count", "routed_nets", "failed_nets", "collision_count", "pair_skew_mm", "elapsed_sec"):
+                            if k in parsed:
+                                summary[k] = parsed[k]
+                        summary["keys"] = list(parsed.keys())[:10]
+                except Exception:
+                    summary["preview"] = raw[:200]
+                out.append({**msg, "content": json.dumps(summary, ensure_ascii=False)})
+                continue
+        out.append(msg)
+    return out
+
 
 async def stream_direct_api(
     messages: list[dict[str, Any]],
@@ -1184,8 +1461,8 @@ async def stream_direct_api(
         yield {"type": "status", "text": f"Calling {model} (step {_round + 1})..."}
         payload = {
             "model": model,
-            "messages": convo,
-            "tools": DIRECT_TOOLS_SCHEMA,
+            "messages": _compact_convo(convo),
+            "tools": LEAN_TOOLS_SCHEMA,
             "tool_choice": "auto",
             "stream": True,
         }
@@ -1298,6 +1575,7 @@ async def stream_direct_api(
         if not tool_calls:
             break
 
+        parsed_calls = []
         for tc in tool_calls:
             fn = tc.get("function") or {}
             tname = fn.get("name", "")
@@ -1305,15 +1583,28 @@ async def stream_direct_api(
                 targs = json.loads(fn.get("arguments") or "{}")
             except Exception:
                 targs = {}
+            parsed_calls.append((tc, tname, targs))
             yield {"type": "tool_call", "name": tname, "args": targs}
+
+        async def _exec_one(tname: str, targs: dict[str, Any]) -> dict[str, Any]:
             handler = _TOOL_DISPATCH.get(tname)
-            if handler:
-                try:
-                    result = await asyncio.to_thread(handler, targs)
-                except Exception as e:
-                    result = {"ok": False, "error": str(e)}
-            else:
-                result = {"ok": False, "error": f"Unknown tool: {tname}"}
+            if not handler:
+                return {"ok": False, "error": f"Unknown tool: {tname}"}
+            try:
+                return await asyncio.to_thread(handler, targs)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        all_readonly = len(parsed_calls) > 1 and all(
+            (tn in _READ_ONLY_TOOL_NAMES) or (tn == "datasheet" and ta.get("action") in ("list", "extract", "get_specs", "audit"))
+            for _, tn, ta in parsed_calls
+        )
+        if all_readonly:
+            results = await asyncio.gather(*[_exec_one(tn, ta) for _, tn, ta in parsed_calls])
+        else:
+            results = [await _exec_one(tn, ta) for _, tn, ta in parsed_calls]
+
+        for (tc, tname, _), result in zip(parsed_calls, results):
             out_str = json.dumps(result, ensure_ascii=False)
             yield {"type": "tool_result", "name": tname, "output": out_str[:2000]}
             convo.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_str})

@@ -227,6 +227,7 @@ async def set_context(request: Request):
 
 
 MUTATING_TOOLS = {
+    "schematic_edit", "pcb_place", "pcb_route", "pcb_board",
     "move_footprints", "legalize_placement", "auto_place_by_connectivity",
     "optimize_placement_rotations", "match_trace_lengths", "autoroute_board_freerouting",
     "add_pcb_tracks", "add_pcb_vias", "delete_pcb_tracks_and_vias",
