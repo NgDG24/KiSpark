@@ -376,5 +376,11 @@ def autoroute_board_freerouting(pcb_path: str, max_passes: int = 10) -> dict[str
     return kt.autoroute_board_freerouting(pcb_path, max_passes=max_passes)
 
 
+@mcp.tool()
+def analyze_circuit_topology() -> dict[str, Any]:
+    """Identify power switching hot-loops, current-sense shunts (Kelvin), and board-edge connectors from live PCB."""
+    return kt.analyze_circuit_topology()
+
+
 if __name__ == "__main__":
     mcp.run()

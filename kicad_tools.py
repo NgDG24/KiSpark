@@ -2500,19 +2500,30 @@ def match_trace_lengths(
 # Connectivity-Driven Auto-Placer & 6-Point Engineering Quality Gate
 # ---------------------------------------------------------------------------
 
+def _clamp_box_to_board(b: dict[str, Any], bbox: dict[str, float], margin: float = 0.5) -> None:
+    lo_x = bbox["min_x_mm"] + b["w"] * 0.5 + margin - b["dx"]
+    hi_x = bbox["max_x_mm"] - b["w"] * 0.5 - margin - b["dx"]
+    lo_y = bbox["min_y_mm"] + b["h"] * 0.5 + margin - b["dy"]
+    hi_y = bbox["max_y_mm"] - b["h"] * 0.5 - margin - b["dy"]
+    if lo_x <= hi_x:
+        b["x"] = max(lo_x, min(hi_x, b["x"]))
+    if lo_y <= hi_y:
+        b["y"] = max(lo_y, min(hi_y, b["y"]))
+
+
 def _force_directed_layout(
     boxes: dict[str, dict[str, Any]],
     edges: list[tuple[str, str, float]],
     anchor_refs: set[str],
     min_gap_mm: float = 0.5,
     iters: int = 45,
+    board_bbox: dict[str, float] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Pure-Python connectivity-clustered placement + overlap legalization."""
+    """Pure-Python connectivity-clustered placement + Edge.Cuts clamping + overlap legalization."""
     state = {k: dict(v) for k, v in boxes.items()}
     if not state:
         return state
 
-    # Center of mass of anchors (or board average)
     if anchor_refs:
         ax = sum(state[r]["x"] for r in anchor_refs if r in state) / max(1, sum(1 for r in anchor_refs if r in state))
         ay = sum(state[r]["y"] for r in anchor_refs if r in state) / max(1, sum(1 for r in anchor_refs if r in state))
@@ -2538,21 +2549,45 @@ def _force_directed_layout(
                 ty = sum(state[n]["y"] * w for n, w in nbrs) / wsum
             else:
                 tx, ty = ax, ay
-            # Pull gently toward connected neighbors while keeping connectors near outer ring
+            # Connectors (J*): snap gently toward nearest Edge.Cuts border when board_bbox is known
             if re.match(r"^J\d+", ref, re.I):
-                dx, dy = b["x"] - ax, b["y"] - ay
-                dist = math.hypot(dx, dy) or 1.0
-                # Blend connectivity pull with slight outward edge bias
-                tx = tx * 0.65 + (ax + (dx / dist) * max(dist, 10.0)) * 0.35
-                ty = ty * 0.65 + (ay + (dy / dist) * max(dist, 10.0)) * 0.35
+                if board_bbox:
+                    d_left = abs(b["x"] - board_bbox["min_x_mm"])
+                    d_right = abs(board_bbox["max_x_mm"] - b["x"])
+                    d_top = abs(b["y"] - board_bbox["min_y_mm"])
+                    d_bot = abs(board_bbox["max_y_mm"] - b["y"])
+                    m = min(d_left, d_right, d_top, d_bot)
+                    if m == d_left:
+                        tx = board_bbox["min_x_mm"] + b["w"] * 0.5 + 0.8
+                    elif m == d_right:
+                        tx = board_bbox["max_x_mm"] - b["w"] * 0.5 - 0.8
+                    elif m == d_top:
+                        ty = board_bbox["min_y_mm"] + b["h"] * 0.5 + 0.8
+                    else:
+                        ty = board_bbox["max_y_mm"] - b["h"] * 0.5 - 0.8
+                else:
+                    dx, dy = b["x"] - ax, b["y"] - ay
+                    dist = math.hypot(dx, dy) or 1.0
+                    tx = tx * 0.65 + (ax + (dx / dist) * max(dist, 10.0)) * 0.35
+                    ty = ty * 0.65 + (ay + (dy / dist) * max(dist, 10.0)) * 0.35
             b["x"] += (tx - b["x"]) * lr
             b["y"] += (ty - b["y"]) * lr
-        # Legalize overlaps every few steps so parts settle tightly without stacking
+            if board_bbox:
+                _clamp_box_to_board(b, board_bbox)
         if step % 5 == 4 or step == iters - 1:
             state = _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=35)
+            if board_bbox:
+                for r, b in state.items():
+                    if r not in anchor_refs:
+                        _clamp_box_to_board(b, board_bbox)
 
-    # Final strict legalization pass
-    return _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=120)
+    state = _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=120)
+    if board_bbox:
+        for r, b in state.items():
+            if r not in anchor_refs:
+                _clamp_box_to_board(b, board_bbox)
+        state = _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=60)
+    return state
 
 
 def auto_place_by_connectivity(
@@ -2606,7 +2641,9 @@ def auto_place_by_connectivity(
             top_ref = max(pad_counts, key=lambda r: pad_counts[r])
             anchors = {top_ref}
 
-        placed = _force_directed_layout(boxes, edges, anchors, min_gap_mm=min_gap_mm)
+        outline = get_board_outline()
+        board_bbox = outline.get("bbox") if outline.get("ok") else None
+        placed = _force_directed_layout(boxes, edges, anchors, min_gap_mm=min_gap_mm, board_bbox=board_bbox)
         to_update = []
         for ref, nb in placed.items():
             if ref in anchors:
@@ -2822,7 +2859,59 @@ def inspect_project_snapshot(project_dir: str = "", sch_path: str = "", pcb_path
 
     out["datasheets"] = list_datasheets(project_dir).get("pdfs", [])
     out["datasheet_specs"] = list(get_datasheet_specs(project_dir).get("specs", {}).keys()) if project_dir else []
+    topo = analyze_circuit_topology()
+    if topo.get("ok"):
+        out["topology"] = topo
     return out
+
+
+def analyze_circuit_topology() -> dict[str, Any]:
+    """Identify power switching hot-loops, current-sense shunts (Kelvin), and board-edge connectors from live PCB."""
+    try:
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        net_to_refs: dict[str, set[str]] = {}
+        ref_to_val: dict[str, str] = {}
+        ref_to_nets: dict[str, set[str]] = {}
+        for fp in fps:
+            ref = fp.reference_field.text.value
+            ref_to_val[ref] = fp.value_field.text.value
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                if not nname or nname.upper() in ("GND", "GNDA", "AGND", "PGND"):
+                    continue
+                net_to_refs.setdefault(nname, set()).add(ref)
+                ref_to_nets.setdefault(ref, set()).add(nname)
+
+        shunts = []
+        for ref, val in sorted(ref_to_val.items()):
+            low_val = val.lower()
+            if re.match(r"^R", ref, re.I) and (
+                "sns" in ref.lower()
+                or "shunt" in low_val
+                or "m" in low_val and any(u in low_val for u in ("mohm", "mω", "mr"))
+                or re.match(r"^0\.0\d+", low_val)
+                or re.match(r"^r0\d+", low_val)
+            ):
+                shunts.append({"ref": ref, "value": val, "nets": sorted(ref_to_nets.get(ref, set()))})
+
+        hot_loops = []
+        for ref in sorted(ref_to_val):
+            if re.match(r"^L\d+", ref, re.I):
+                lnets = ref_to_nets.get(ref, set())
+                neighbors = sorted({r for n in lnets for r in net_to_refs.get(n, set()) if r != ref})
+                hot_loops.append({"inductor": ref, "value": ref_to_val[ref], "connected_parts": neighbors, "nets": sorted(lnets)})
+
+        connectors = [{"ref": r, "value": v} for r, v in sorted(ref_to_val.items()) if re.match(r"^J\d+", r, re.I)]
+        return {
+            "ok": True,
+            "switching_hot_loops": hot_loops,
+            "current_sense_shunts": shunts,
+            "edge_connectors": connectors,
+            "guidance": "Keep switching_hot_loops tightly clustered; route current_sense_shunts with 4-wire Kelvin + match_trace_lengths; place edge_connectors along Edge.Cuts.",
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 def autoroute_board_freerouting(pcb_path: str, max_passes: int = 10, save_first: bool = True) -> dict[str, Any]:

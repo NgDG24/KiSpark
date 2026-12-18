@@ -7,6 +7,7 @@ Every backend yields uniform event dicts:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -1060,6 +1061,14 @@ DIRECT_TOOLS_SCHEMA = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_circuit_topology",
+            "description": "Identify power switching hot-loops (inductor+IC+MOSFET), current-sense shunts (Kelvin), and board-edge connectors.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 _TOOL_DISPATCH = {
@@ -1159,7 +1168,30 @@ _TOOL_DISPATCH = {
     "autoroute_board_freerouting": lambda a: kt.autoroute_board_freerouting(
         a["pcb_path"], max_passes=a.get("max_passes", 10),
     ),
+    "analyze_circuit_topology": lambda a: kt.analyze_circuit_topology(),
 }
+
+
+def _vision_image_message(result: dict[str, Any]) -> dict[str, Any] | None:
+    """If a render tool produced a PNG <= 2MB, return a multimodal image_url user message for Vision models."""
+    fpath = str(result.get("file") or "")
+    if not fpath.lower().endswith(".png") or not os.path.isfile(fpath):
+        return None
+    try:
+        raw = Path(fpath).read_bytes()
+        if len(raw) > 2 * 1024 * 1024:
+            return None
+        b64 = base64.b64encode(raw).decode("ascii")
+        side = result.get("side", "top")
+        return {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"[Visual Feedback] Rendered PCB ({side} view). Inspect component spacing, hot-loops, silkscreen, and routing quality:"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            ],
+        }
+    except Exception:
+        return None
 
 
 async def stream_direct_api(
@@ -1317,5 +1349,9 @@ async def stream_direct_api(
             out_str = json.dumps(result, ensure_ascii=False)
             yield {"type": "tool_result", "name": tname, "output": out_str[:2000]}
             convo.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_str})
+            if isinstance(result, dict) and result.get("ok") and result.get("file", "").lower().endswith(".png"):
+                vmsg = _vision_image_message(result)
+                if vmsg:
+                    convo.append(vmsg)
 
     yield {"type": "done"}
