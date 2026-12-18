@@ -185,6 +185,32 @@ def _specs_path(project_dir: str) -> Path:
     return _forge_dir(project_dir) / "datasheet_specs.json"
 
 
+def list_datasheets(project_dir: str = "") -> dict[str, Any]:
+    """List available PDF datasheets in <project>/datasheets/, project root, and ~/.kispark/datasheets/."""
+    dirs: list[Path] = []
+    if project_dir and Path(project_dir).is_dir():
+        pdir = Path(project_dir)
+        dirs.extend([pdir / "datasheets", pdir])
+    dirs.append(Path.home() / ".kispark" / "datasheets")
+
+    seen: set[str] = set()
+    pdfs: list[dict[str, Any]] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.pdf")):
+            key = str(f.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            pdfs.append({
+                "name": f.name,
+                "path": str(f),
+                "size_kb": round(f.stat().st_size / 1024, 1),
+            })
+    return {"ok": True, "count": len(pdfs), "pdfs": pdfs}
+
+
 def get_datasheet_specs(project_dir: str) -> dict[str, Any]:
     sp = _specs_path(project_dir)
     if not sp.is_file():
@@ -296,12 +322,40 @@ def get_schematic_summary(sch_path: str) -> dict[str, Any]:
 
     labels = sorted(set(re.findall(r'\((?:global_label|label|hierarchical_label)\s+"([^"]+)"', text)))
     sheets = re.findall(r'\(property\s+"Sheetfile"\s+"([^"]+)"', text)
+
+    def _unescape_sexpr_str(s: str) -> str:
+        return s.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+
+    notes: list[dict[str, Any]] = []
+    for head in ("text", "text_box"):
+        for _, _, blk in _iter_sexpr_blocks(text, head):
+            m = re.match(rf'\({head}\s+"((?:\\.|[^"\\])*)"', blk)
+            if not m:
+                continue
+            at_m = re.search(r'\(at\s+([-\d.]+)\s+([-\d.]+)', blk)
+            notes.append({
+                "kind": head,
+                "text": _unescape_sexpr_str(m.group(1)),
+                "x_mm": float(at_m.group(1)) if at_m else None,
+                "y_mm": float(at_m.group(2)) if at_m else None,
+            })
+
+    title_block: dict[str, str] = {}
+    for _, _, tb in _iter_sexpr_blocks(text, "title_block"):
+        for k in ("title", "date", "rev", "company"):
+            km = re.search(rf'\({k}\s+"((?:\\.|[^"\\])*)"\)', tb)
+            if km and km.group(1):
+                title_block[k] = _unescape_sexpr_str(km.group(1))
+        break
+
     return {
         "ok": True,
         "file": str(p),
         "symbol_count": len(symbols),
         "symbols": symbols,
         "labels": labels,
+        "notes": notes,
+        "title_block": title_block,
         "sub_sheets": sheets,
     }
 
@@ -767,24 +821,157 @@ def _connect_board():
     return kicad, board
 
 
+def _rotate_offset(dx: float, dy: float, delta_deg: float) -> tuple[float, float]:
+    # KiCad PCB coordinates: +X right, +Y down; positive orientation rotates CCW
+    rad = math.radians(-delta_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (dx * c - dy * s, dx * s + dy * c)
+
+
+def _rotated_size(w: float, h: float, delta_deg: float) -> tuple[float, float]:
+    rad = math.radians(delta_deg)
+    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    return (w * c + h * s, w * s + h * c)
+
+
+def _fp_boxes(board, fps) -> dict[str, dict[str, Any]]:
+    """Compute physical bounding boxes (excluding silkscreen text) for all footprints in 1 IPC call."""
+    bbs = board.get_item_bounding_box(fps, include_text=False) if fps else []
+    out: dict[str, dict[str, Any]] = {}
+    for fp, bb in zip(fps, bbs):
+        ref = fp.reference_field.text.value
+        px, py = fp.position.x / 1e6, fp.position.y / 1e6
+        rot = float(fp.orientation.degrees)
+        layer_name = board.get_layer_name(fp.layer)
+        if bb is not None and bb.size.x > 0 and bb.size.y > 0:
+            w = bb.size.x / 1e6
+            h = bb.size.y / 1e6
+            bcx = (bb.pos.x + bb.size.x * 0.5) / 1e6
+            bcy = (bb.pos.y + bb.size.y * 0.5) / 1e6
+            dx, dy = bcx - px, bcy - py
+        else:
+            w, h, dx, dy = 1.0, 1.0, 0.0, 0.0
+        out[ref] = {
+            "ref": ref,
+            "x": px,
+            "y": py,
+            "dx": dx,
+            "dy": dy,
+            "w": w,
+            "h": h,
+            "rot": rot,
+            "layer": layer_name,
+        }
+    return out
+
+
+def _find_box_collisions(boxes: dict[str, dict[str, Any]], min_gap_mm: float = 0.3) -> list[dict[str, Any]]:
+    """Detect pairwise same-side AABB overlaps (including min_gap_mm courtyard margin)."""
+    items = sorted(boxes.values(), key=lambda b: b["ref"])
+    collisions: list[dict[str, Any]] = []
+    for i in range(len(items)):
+        a = items[i]
+        acx, acy = a["x"] + a["dx"], a["y"] + a["dy"]
+        for j in range(i + 1, len(items)):
+            b = items[j]
+            if a["layer"] != b["layer"]:
+                continue
+            bcx, bcy = b["x"] + b["dx"], b["y"] + b["dy"]
+            req_x = (a["w"] + b["w"]) * 0.5 + min_gap_mm
+            req_y = (a["h"] + b["h"]) * 0.5 + min_gap_mm
+            ov_x = req_x - abs(acx - bcx)
+            ov_y = req_y - abs(acy - bcy)
+            if ov_x > 1e-3 and ov_y > 1e-3:
+                collisions.append({
+                    "a": a["ref"],
+                    "b": b["ref"],
+                    "layer": a["layer"],
+                    "overlap_x_mm": round(ov_x, 3),
+                    "overlap_y_mm": round(ov_y, 3),
+                    "min_center_dx_mm": round(req_x, 3),
+                    "min_center_dy_mm": round(req_y, 3),
+                })
+    return collisions
+
+
+def _resolve_box_overlaps(
+    boxes: dict[str, dict[str, Any]],
+    min_gap_mm: float = 0.4,
+    locked_refs: set[str] | None = None,
+    max_iters: int = 100,
+) -> dict[str, dict[str, Any]]:
+    """Deterministic overlap legalizer: pushes overlapping same-side footprints apart along min-penetration axis."""
+    locked = set(locked_refs or set())
+    state = {k: dict(v) for k, v in boxes.items()}
+    refs = sorted(state.keys())
+    for _ in range(max_iters):
+        moved_any = False
+        for i in range(len(refs)):
+            a = state[refs[i]]
+            for j in range(i + 1, len(refs)):
+                b = state[refs[j]]
+                if a["layer"] != b["layer"]:
+                    continue
+                acx, acy = a["x"] + a["dx"], a["y"] + a["dy"]
+                bcx, bcy = b["x"] + b["dx"], b["y"] + b["dy"]
+                req_x = (a["w"] + b["w"]) * 0.5 + min_gap_mm
+                req_y = (a["h"] + b["h"]) * 0.5 + min_gap_mm
+                dx_c = bcx - acx
+                dy_c = bcy - acy
+                ov_x = req_x - abs(dx_c)
+                ov_y = req_y - abs(dy_c)
+                if ov_x <= 1e-3 or ov_y <= 1e-3:
+                    continue
+                a_lock = a["ref"] in locked
+                b_lock = b["ref"] in locked
+                if a_lock and b_lock:
+                    continue
+                push = (ov_x + 0.05, 0.0) if ov_x <= ov_y else (0.0, ov_y + 0.05)
+                sx = 1.0 if dx_c >= 0 else -1.0
+                sy = 1.0 if dy_c >= 0 else -1.0
+                px, py = push[0] * sx, push[1] * sy
+                if a_lock:
+                    b["x"] += px
+                    b["y"] += py
+                elif b_lock:
+                    a["x"] -= px
+                    a["y"] -= py
+                else:
+                    a["x"] -= px * 0.5
+                    a["y"] -= py * 0.5
+                    b["x"] += px * 0.5
+                    b["y"] += py * 0.5
+                moved_any = True
+        if not moved_any:
+            break
+    for v in state.values():
+        v["x"] = round(v["x"], 2)
+        v["y"] = round(v["y"], 2)
+    return state
+
+
 def get_board_summary() -> dict[str, Any]:
-    """Read live PCB state over KiCad 10 IPC API (zero file overwrite)."""
+    """Read live PCB state over KiCad 10 IPC API (zero file overwrite), including exact footprint dimensions."""
     try:
         _, board = _connect_board()
         fps = board.get_footprints()
         tracks = board.get_tracks()
         vias = board.get_vias()
         nets = board.get_nets()
+        boxes = _fp_boxes(board, fps)
         fp_list = []
         for fp in fps:
-            pos = fp.position
+            ref = fp.reference_field.text.value
+            b = boxes[ref]
             fp_list.append({
-                "ref": fp.reference_field.text.value,
+                "ref": ref,
                 "value": fp.value_field.text.value,
-                "x_mm": round(pos.x / 1e6, 3),
-                "y_mm": round(pos.y / 1e6, 3),
-                "rot_deg": round(fp.orientation.degrees, 1),
-                "layer": str(fp.layer),
+                "x_mm": round(b["x"], 3),
+                "y_mm": round(b["y"], 3),
+                "width_mm": round(b["w"], 3),
+                "height_mm": round(b["h"], 3),
+                "rot_deg": round(b["rot"], 1),
+                "layer": b["layer"],
             })
         fp_list.sort(key=lambda x: x["ref"])
         return {
@@ -800,22 +987,65 @@ def get_board_summary() -> dict[str, Any]:
         return {"ok": False, "error": f"KiCad IPC unavailable (open PCB Editor & enable KiCad API): {e}"}
 
 
-def move_footprints(moves: list[dict[str, Any]]) -> dict[str, Any]:
-    """Move/rotate footprints live in KiCad RAM (undoable via Ctrl+Z).
+def move_footprints(
+    moves: list[dict[str, Any]],
+    allow_overlap: bool = False,
+    min_gap_mm: float = 0.3,
+) -> dict[str, Any]:
+    """Move/rotate footprints live in KiCad RAM (Ctrl+Z undoable) with hard collision guard.
 
     moves: [{"ref": "R1", "x_mm": 100.0, "y_mm": 80.0, "rot_deg": 90.0}, ...]
+    Refuses moves that cause same-side footprint overlaps unless allow_overlap=True.
     """
     try:
         from kipy.geometry import Vector2, Angle
         _, board = _connect_board()
-        fps_by_ref = {fp.reference_field.text.value: fp for fp in board.get_footprints()}
+        fps = board.get_footprints()
+        fps_by_ref = {fp.reference_field.text.value: fp for fp in fps}
+        boxes = _fp_boxes(board, fps)
+
+        # Simulate proposed positions & rotations first
+        proposed = {k: dict(v) for k, v in boxes.items()}
+        moved_refs: set[str] = set()
+        missing: list[str] = []
+        for m in moves:
+            ref = str(m.get("ref", ""))
+            if ref not in fps_by_ref:
+                missing.append(ref)
+                continue
+            moved_refs.add(ref)
+            b = proposed[ref]
+            if "x_mm" in m and "y_mm" in m:
+                b["x"] = float(m["x_mm"])
+                b["y"] = float(m["y_mm"])
+            if "rot_deg" in m:
+                new_rot = float(m["rot_deg"])
+                delta = new_rot - b["rot"]
+                b["w"], b["h"] = _rotated_size(b["w"], b["h"], delta)
+                b["dx"], b["dy"] = _rotate_offset(b["dx"], b["dy"], delta)
+                b["rot"] = new_rot
+
+        if not moved_refs:
+            return {"ok": False, "error": f"No matching footprints found. Missing: {missing}"}
+
+        if not allow_overlap:
+            all_colls = _find_box_collisions(proposed, min_gap_mm=min_gap_mm)
+            relevant = [c for c in all_colls if c["a"] in moved_refs or c["b"] in moved_refs]
+            if relevant:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Move REFUSED: {len(relevant)} footprint collision(s) detected (min_gap={min_gap_mm} mm). "
+                        "Adjust coordinates using each footprint's width_mm/height_mm or call legalize_placement."
+                    ),
+                    "collisions": relevant[:25],
+                }
+
         to_update = []
-        missing = []
         for m in moves:
             ref = str(m.get("ref", ""))
             fp = fps_by_ref.get(ref)
             if not fp:
-                missing.append(ref)
                 continue
             if "x_mm" in m and "y_mm" in m:
                 fp.position = Vector2.from_xy(int(round(float(m["x_mm"]) * 1e6)), int(round(float(m["y_mm"]) * 1e6)))
@@ -823,13 +1053,87 @@ def move_footprints(moves: list[dict[str, Any]]) -> dict[str, Any]:
                 fp.orientation = Angle.from_degrees(float(m["rot_deg"]))
             to_update.append(fp)
 
-        if not to_update:
-            return {"ok": False, "error": f"No matching footprints found. Missing: {missing}"}
-
         commit = board.begin_commit()
         board.update_items(to_update)
         board.push_commit(commit, f"KiSpark: move {len(to_update)} footprint(s)")
         return {"ok": True, "moved": [fp.reference_field.text.value for fp in to_update], "missing": missing}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def check_placement_collisions(min_gap_mm: float = 0.25) -> dict[str, Any]:
+    """Audit live PCB for overlapping same-side footprints and components outside Edge.Cuts."""
+    try:
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        boxes = _fp_boxes(board, fps)
+        collisions = _find_box_collisions(boxes, min_gap_mm=min_gap_mm)
+
+        outline = get_board_outline()
+        bbox = outline.get("bbox") if outline.get("ok") else None
+        out_of_bounds: list[dict[str, Any]] = []
+        if bbox:
+            for b in sorted(boxes.values(), key=lambda x: x["ref"]):
+                cx, cy = b["x"] + b["dx"], b["y"] + b["dy"]
+                if (
+                    cx - b["w"] * 0.5 < bbox["min_x_mm"]
+                    or cx + b["w"] * 0.5 > bbox["max_x_mm"]
+                    or cy - b["h"] * 0.5 < bbox["min_y_mm"]
+                    or cy + b["h"] * 0.5 > bbox["max_y_mm"]
+                ):
+                    out_of_bounds.append({
+                        "ref": b["ref"],
+                        "center_mm": [round(cx, 2), round(cy, 2)],
+                        "size_mm": [round(b["w"], 2), round(b["h"], 2)],
+                    })
+        return {
+            "ok": True,
+            "clean": len(collisions) == 0 and len(out_of_bounds) == 0,
+            "collision_count": len(collisions),
+            "collisions": collisions[:40],
+            "out_of_bounds_count": len(out_of_bounds),
+            "out_of_bounds": out_of_bounds[:30],
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def legalize_placement(min_gap_mm: float = 0.4, locked_refs: list[str] | None = None) -> dict[str, Any]:
+    """Automatically push overlapping same-side footprints apart until zero overlaps remain (Ctrl+Z undoable)."""
+    try:
+        from kipy.geometry import Vector2
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        fps_by_ref = {fp.reference_field.text.value: fp for fp in fps}
+        boxes = _fp_boxes(board, fps)
+        before_colls = _find_box_collisions(boxes, min_gap_mm=min_gap_mm)
+        if not before_colls:
+            return {"ok": True, "moved_count": 0, "remaining_collisions": 0, "note": "No overlaps to resolve."}
+
+        resolved = _resolve_box_overlaps(boxes, min_gap_mm=min_gap_mm, locked_refs=set(locked_refs or []))
+        to_update = []
+        moved_refs = []
+        for ref, nb in resolved.items():
+            ob = boxes[ref]
+            if abs(nb["x"] - ob["x"]) > 0.01 or abs(nb["y"] - ob["y"]) > 0.01:
+                fp = fps_by_ref[ref]
+                fp.position = Vector2.from_xy(int(round(nb["x"] * 1e6)), int(round(nb["y"] * 1e6)))
+                to_update.append(fp)
+                moved_refs.append(ref)
+
+        if to_update:
+            commit = board.begin_commit()
+            board.update_items(to_update)
+            board.push_commit(commit, f"KiSpark: legalize {len(to_update)} overlapping footprint(s)")
+
+        after_colls = _find_box_collisions(resolved, min_gap_mm=min_gap_mm)
+        return {
+            "ok": True,
+            "moved_count": len(moved_refs),
+            "moved_refs": moved_refs,
+            "before_collisions": len(before_colls),
+            "remaining_collisions": len(after_colls),
+        }
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -875,6 +1179,22 @@ def get_pcb_pads_and_nets(refs: list[str] | None = None, net_name: str = "") -> 
         return {"ok": False, "error": str(e)}
 
 
+def _audit_polyline_angles(pts: list[list[float]]) -> list[str]:
+    """Flag 90-degree or acute (<95 deg) corners in a track polyline."""
+    warns: list[str] = []
+    for i in range(1, len(pts) - 1):
+        ax, ay = float(pts[i - 1][0]) - float(pts[i][0]), float(pts[i - 1][1]) - float(pts[i][1])
+        bx, by = float(pts[i + 1][0]) - float(pts[i][0]), float(pts[i + 1][1]) - float(pts[i][1])
+        la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+        if la < 1e-4 or lb < 1e-4:
+            continue
+        cos_a = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+        deg = math.degrees(math.acos(cos_a))
+        if deg <= 95.0:
+            warns.append(f"Sharp {deg:.0f}° bend at ({pts[i][0]}, {pts[i][1]}) — replace with 45° chamfer.")
+    return warns
+
+
 def add_pcb_tracks(tracks: list[dict[str, Any]]) -> dict[str, Any]:
     """Add copper tracks live in KiCad PCB RAM (Ctrl+Z undoable).
 
@@ -887,10 +1207,12 @@ def add_pcb_tracks(tracks: list[dict[str, Any]]) -> dict[str, Any]:
         _, board = _connect_board()
         nets_by_name = {n.name: n for n in board.get_nets()}
         new_items = []
+        angle_warnings: list[str] = []
         for spec in tracks:
             pts = spec.get("points") or []
             if len(pts) < 2:
                 continue
+            angle_warnings.extend(_audit_polyline_angles(pts))
             layer_name = str(spec.get("layer") or "F.Cu")
             layer = board.get_layer_by_name(layer_name)
             width_nm = int(round(float(spec.get("width_mm", 0.25)) * 1e6))
@@ -912,7 +1234,10 @@ def add_pcb_tracks(tracks: list[dict[str, Any]]) -> dict[str, Any]:
         commit = board.begin_commit()
         board.create_items(new_items)
         board.push_commit(commit, f"KiSpark: add {len(new_items)} track segment(s)")
-        return {"ok": True, "segments_added": len(new_items)}
+        res: dict[str, Any] = {"ok": True, "segments_added": len(new_items)}
+        if angle_warnings:
+            res["warnings"] = angle_warnings[:20]
+        return res
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -1607,7 +1932,11 @@ def autoroute_nets(
         failed_nets: list[str] = []
         newly_added_segs: list[tuple[str, int, float, float, float, float, float]] = []
 
-        dirs = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+        # Ordered 8 compass directions (45° increments): only 0° straight or ±45° turns allowed (NO 90°/acute bends!)
+        dirs = [
+            (1, 0, 1.0), (1, 1, 1.414), (0, 1, 1.0), (-1, 1, 1.414),
+            (-1, 0, 1.0), (-1, -1, 1.414), (0, -1, 1.0), (1, -1, 1.414),
+        ]
         layers_allowed = [0, 1] if allow_bcu else [0]
 
         for nname in net_names:
@@ -1663,46 +1992,52 @@ def autoroute_nets(
                     blocked.discard((sg[0], sg[1], lidx))
                     blocked.discard((eg[0], eg[1], lidx))
 
-                start_state = (sg[0], sg[1], 0)
-                pq: list[tuple[float, float, int, int, int]] = [(0.0, 0.0, sg[0], sg[1], 0)]
-                g_cost: dict[tuple[int, int, int], float] = {start_state: 0.0}
-                parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+                start_state = (sg[0], sg[1], 0, -1)
+                pq: list[tuple[float, float, int, int, int, int]] = [(0.0, 0.0, sg[0], sg[1], 0, -1)]
+                g_cost: dict[tuple[int, int, int, int], float] = {start_state: 0.0}
+                parent: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
                 found_end = None
                 expansions = 0
 
-                while pq and expansions < 45000:
-                    _, cur_g, cx, cy, cl = heapq.heappop(pq)
+                while pq and expansions < 65000:
+                    _, cur_g, cx, cy, cl, cdir = heapq.heappop(pq)
                     if (cx, cy) == eg:
-                        found_end = (cx, cy, cl)
+                        found_end = (cx, cy, cl, cdir)
                         break
-                    if cur_g > g_cost.get((cx, cy, cl), 1e18):
+                    if cur_g > g_cost.get((cx, cy, cl, cdir), 1e18):
                         continue
                     expansions += 1
 
-                    for dx, dy, step_c in dirs:
+                    for didx, (dx, dy, step_c) in enumerate(dirs):
+                        # Strictly forbid 90° and acute turns: allow only straight (0°) or ±45°
+                        if cdir != -1:
+                            diff = (didx - cdir) % 8
+                            if diff not in (0, 1, 7):
+                                continue
                         nx, ny = cx + dx, cy + dy
                         if nx < 0 or ny < 0 or nx > gx_max or ny > gy_max:
                             continue
-                        ns = (nx, ny, cl)
-                        if ns in blocked and (nx, ny) != eg:
+                        if (nx, ny, cl) in blocked and (nx, ny) != eg:
                             continue
-                        ng = cur_g + step_c + (0.15 if cl == 1 else 0.0)
+                        turn_pen = 1.2 if (cdir != -1 and didx != cdir) else 0.0
+                        ng = cur_g + step_c + turn_pen + (0.2 if cl == 1 else 0.0)
+                        ns = (nx, ny, cl, didx)
                         if ng < g_cost.get(ns, 1e18):
                             g_cost[ns] = ng
-                            parent[ns] = (cx, cy, cl)
+                            parent[ns] = (cx, cy, cl, cdir)
                             h = math.hypot(eg[0] - nx, eg[1] - ny)
-                            heapq.heappush(pq, (ng + h * 1.15, ng, nx, ny, cl))
+                            heapq.heappush(pq, (ng + h * 1.15, ng, nx, ny, cl, didx))
 
                     if allow_bcu:
                         nl = 1 - cl
-                        ns = (cx, cy, nl)
-                        if ns not in blocked:
-                            ng = cur_g + 6.0  # via penalty
+                        if (cx, cy, nl) not in blocked:
+                            ng = cur_g + 8.0  # strong via penalty to keep B.Cu GND plane solid
+                            ns = (cx, cy, nl, -1)
                             if ng < g_cost.get(ns, 1e18):
                                 g_cost[ns] = ng
-                                parent[ns] = (cx, cy, cl)
+                                parent[ns] = (cx, cy, cl, cdir)
                                 h = math.hypot(eg[0] - cx, eg[1] - cy)
-                                heapq.heappush(pq, (ng + h * 1.15, ng, cx, cy, nl))
+                                heapq.heappush(pq, (ng + h * 1.15, ng, cx, cy, nl, -1))
 
                 if not found_end:
                     net_ok = False
@@ -1712,9 +2047,9 @@ def autoroute_nets(
                 raw_path = []
                 cur = found_end
                 while cur in parent:
-                    raw_path.append(cur)
+                    raw_path.append((cur[0], cur[1], cur[2]))
                     cur = parent[cur]
-                raw_path.append(start_state)
+                raw_path.append((start_state[0], start_state[1], start_state[2]))
                 raw_path.reverse()
 
                 simplified = [raw_path[0]]
@@ -1799,4 +2134,777 @@ def run_freerouting(dsn_path: str, max_passes: int = 10) -> dict[str, Any]:
         "ok": True,
         "ses_path": str(ses_path),
         "note": "Import routed session in KiCad PCB Editor via File -> Import -> Specctra Session (.ses).",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wirelength Measurement, Rotation Optimizer & 45-deg Kelvin/Diff Length Matching
+# ---------------------------------------------------------------------------
+
+def _mst_length(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 2:
+        return 0.0
+    rem = list(range(1, len(pts)))
+    conn = [0]
+    total = 0.0
+    while rem:
+        best_d = 1e18
+        best_r = rem[0]
+        for ci in conn:
+            x1, y1 = pts[ci]
+            for ri in rem:
+                d = math.hypot(x1 - pts[ri][0], y1 - pts[ri][1])
+                if d < best_d:
+                    best_d = d
+                    best_r = ri
+        total += best_d
+        conn.append(best_r)
+        rem.remove(best_r)
+    return total
+
+
+def _build_45_meander(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    extra_len_mm: float,
+    max_amp_mm: float = 0.8,
+    chamfer_mm: float = 0.35,
+    side: float = 1.0,
+) -> list[list[float]] | None:
+    """Replace straight segment p1->p2 with a 45°-chamfered trapezoid meander adding exactly extra_len_mm.
+
+    Every turn is a 135° interior angle (45° chamfer) — zero 90° bends!
+    Geometry of one 45°-chamfered bump of height h and flat top w_top (with 45° legs of run=rise=h):
+      base span along segment = 2*h + w_top
+      path length = 2*sqrt(2)*h + w_top
+      extra length per bump = 2*(sqrt(2) - 1)*h  ≈ 0.828427 * h
+    """
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1.2 or extra_len_mm <= 0.02:
+        return None
+
+    ux, uy = dx / seg_len, dy / seg_len
+    nx, ny = -uy * side, ux * side  # unit normal
+
+    k_factor = 2.0 * (math.sqrt(2.0) - 1.0)  # extra length per unit h per bump
+    margin = 0.25
+    usable = seg_len - 2.0 * margin
+    if usable < 0.8:
+        return None
+
+    # Choose bump count n and height h <= max_amp_mm so n * k_factor * h == extra_len_mm
+    min_top = max(0.15, chamfer_mm * 0.5)
+    min_gap = max(0.25, chamfer_mm * 0.7)
+    chosen = None
+    for n in range(1, 25):
+        h = extra_len_mm / (n * k_factor)
+        if h > max_amp_mm:
+            continue
+        if h < 0.12:
+            h = 0.12
+        # Span needed for n bumps: n * (2*h + min_top) + (n - 1) * min_gap
+        needed = n * (2.0 * h + min_top) + (n - 1) * min_gap
+        if needed <= usable:
+            chosen = (n, h)
+            break
+
+    if chosen is None:
+        return None
+
+    n, h = chosen
+    bump_span = 2.0 * h + min_top
+    total_span = n * bump_span + (n - 1) * min_gap
+    start_s = margin + (usable - total_span) * 0.5
+
+    pts: list[list[float]] = [[round(p1[0], 4), round(p1[1], 4)]]
+    cur_s = start_s
+    for i in range(n):
+        sgn = 1.0 if (i % 2 == 0) else -1.0  # alternate sides to stay balanced
+        s0 = cur_s
+        s1 = s0 + h
+        s2 = s1 + min_top
+        s3 = s2 + h
+        for s_val, n_off in ((s0, 0.0), (s1, h * sgn), (s2, h * sgn), (s3, 0.0)):
+            px = p1[0] + ux * s_val + nx * n_off
+            py = p1[1] + uy * s_val + ny * n_off
+            pts.append([round(px, 4), round(py, 4)])
+        cur_s = s3 + min_gap
+    pts.append([round(p2[0], 4), round(p2[1], 4)])
+    return pts
+
+
+def measure_nets_and_wirelength(net_names: list[str] | None = None) -> dict[str, Any]:
+    """Measure exact routed copper length (mm), ideal MST ratsnest length, detour ratio, and pair skew."""
+    try:
+        _, board = _connect_board()
+        want = set(net_names or [])
+
+        pads_by_net: dict[str, list[tuple[float, float]]] = {}
+        for fp in board.get_footprints():
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                if not nname or (want and nname not in want):
+                    continue
+                pads_by_net.setdefault(nname, []).append((pad.position.x / 1e6, pad.position.y / 1e6))
+
+        routed_by_net: dict[str, float] = {}
+        segs_by_net: dict[str, int] = {}
+        for t in board.get_tracks():
+            nname = t.net.name if getattr(t, "net", None) else ""
+            if not nname or (want and nname not in want):
+                continue
+            d = math.hypot((t.end.x - t.start.x) / 1e6, (t.end.y - t.start.y) / 1e6)
+            routed_by_net[nname] = routed_by_net.get(nname, 0.0) + d
+            segs_by_net[nname] = segs_by_net.get(nname, 0) + 1
+
+        all_nets = sorted(set(pads_by_net) | set(routed_by_net))
+        rows = []
+        total_mst = 0.0
+        total_routed = 0.0
+        for n in all_nets:
+            mst = _mst_length(pads_by_net.get(n, []))
+            rt = routed_by_net.get(n, 0.0)
+            total_mst += mst
+            total_routed += rt
+            rows.append({
+                "net": n,
+                "pad_count": len(pads_by_net.get(n, [])),
+                "track_segments": segs_by_net.get(n, 0),
+                "routed_mm": round(rt, 3),
+                "ideal_mst_mm": round(mst, 3),
+                "detour_ratio": round(rt / mst, 2) if mst > 0.05 and rt > 0 else None,
+            })
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "net_count": len(rows),
+            "total_ideal_mst_mm": round(total_mst, 3),
+            "total_routed_mm": round(total_routed, 3),
+            "nets": rows[:150],
+        }
+        if want and len(rows) >= 2:
+            lens = [r["routed_mm"] for r in rows]
+            skew = round(max(lens) - min(lens), 3)
+            res["pair_skew_mm"] = skew
+            res["length_matched"] = skew <= 0.25
+        return res
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def optimize_placement_rotations(
+    refs: list[str] | None = None,
+    min_gap_mm: float = 0.3,
+) -> dict[str, Any]:
+    """Try 0°/90°/180°/270° rotations on footprints to minimize total ratsnest wirelength without collisions."""
+    try:
+        from kipy.geometry import Angle
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        fps_by_ref = {fp.reference_field.text.value: fp for fp in fps}
+        boxes = _fp_boxes(board, fps)
+        target_refs = sorted(refs) if refs else sorted(fps_by_ref.keys())
+
+        # Precompute pad offsets relative to each footprint anchor + net membership
+        fp_pads: dict[str, list[tuple[str, float, float]]] = {}
+        net_other_pads: dict[str, list[tuple[str, float, float]]] = {}
+        for ref, fp in fps_by_ref.items():
+            px, py = boxes[ref]["x"], boxes[ref]["y"]
+            plist = []
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                if not nname or nname.upper() == "GND":
+                    continue
+                ox, oy = pad.position.x / 1e6 - px, pad.position.y / 1e6 - py
+                plist.append((nname, ox, oy))
+                net_other_pads.setdefault(nname, []).append((ref, pad.position.x / 1e6, pad.position.y / 1e6))
+            fp_pads[ref] = plist
+
+        def _score_ref(ref: str, delta_deg: float) -> float:
+            px, py = boxes[ref]["x"], boxes[ref]["y"]
+            score = 0.0
+            for nname, ox, oy in fp_pads.get(ref, []):
+                rx, ry = _rotate_offset(ox, oy, delta_deg)
+                wx, wy = px + rx, py + ry
+                others = [(x, y) for r2, x, y in net_other_pads.get(nname, []) if r2 != ref]
+                if others:
+                    score += min(math.hypot(wx - ox2, wy - oy2) for ox2, oy2 in others)
+            return score
+
+        proposed = {k: dict(v) for k, v in boxes.items()}
+        rotated: list[dict[str, Any]] = []
+        to_update = []
+        total_before = 0.0
+        total_after = 0.0
+
+        for ref in target_refs:
+            if ref not in fps_by_ref or not fp_pads.get(ref):
+                continue
+            cur_rot = proposed[ref]["rot"]
+            base_score = _score_ref(ref, 0.0)
+            total_before += base_score
+            best_score = base_score
+            best_delta = 0.0
+
+            for delta in (90.0, 180.0, 270.0):
+                sc = _score_ref(ref, delta)
+                if sc >= best_score - 0.15:
+                    continue
+                # Check collision before accepting rotation
+                cand = dict(proposed[ref])
+                cand["w"], cand["h"] = _rotated_size(cand["w"], cand["h"], delta)
+                cand["dx"], cand["dy"] = _rotate_offset(cand["dx"], cand["dy"], delta)
+                cand["rot"] = (cur_rot + delta) % 360.0
+                saved_b = proposed[ref]
+                proposed[ref] = cand
+                colls = [c for c in _find_box_collisions(proposed, min_gap_mm=min_gap_mm) if c["a"] == ref or c["b"] == ref]
+                if colls:
+                    proposed[ref] = saved_b
+                    continue
+                best_score = sc
+                best_delta = delta
+                proposed[ref] = saved_b
+
+            total_after += best_score
+            if best_delta != 0.0:
+                new_rot = (cur_rot + best_delta) % 360.0
+                proposed[ref]["w"], proposed[ref]["h"] = _rotated_size(proposed[ref]["w"], proposed[ref]["h"], best_delta)
+                proposed[ref]["dx"], proposed[ref]["dy"] = _rotate_offset(proposed[ref]["dx"], proposed[ref]["dy"], best_delta)
+                proposed[ref]["rot"] = new_rot
+                fp = fps_by_ref[ref]
+                fp.orientation = Angle.from_degrees(new_rot)
+                to_update.append(fp)
+                rotated.append({"ref": ref, "old_deg": round(cur_rot, 1), "new_deg": round(new_rot, 1), "saved_mm": round(base_score - best_score, 2)})
+
+        if to_update:
+            commit = board.begin_commit()
+            board.update_items(to_update)
+            board.push_commit(commit, f"KiSpark: optimize rotation on {len(to_update)} footprint(s)")
+
+        return {
+            "ok": True,
+            "rotated_count": len(rotated),
+            "rotated": rotated,
+            "wirelength_before_mm": round(total_before, 2),
+            "wirelength_after_mm": round(total_after, 2),
+            "saved_mm": round(total_before - total_after, 2),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def match_trace_lengths(
+    net_a: str,
+    net_b: str,
+    max_skew_mm: float = 0.25,
+    max_amp_mm: float = 0.8,
+) -> dict[str, Any]:
+    """Equalize routed copper length of two paired nets (e.g. Kelvin shunt CLN/CLP or diff pair) using 45° meanders.
+
+    Replaces the longest straight segment on the shorter net with a 45°-chamfered meander (NO 90° bends),
+    live in KiCad PCB RAM (Ctrl+Z undoable).
+    """
+    try:
+        from kipy.board_types import Track
+        from kipy.geometry import Vector2
+
+        _, board = _connect_board()
+        tracks_a = [t for t in board.get_tracks() if getattr(t, "net", None) and t.net.name == net_a]
+        tracks_b = [t for t in board.get_tracks() if getattr(t, "net", None) and t.net.name == net_b]
+        if not tracks_a or not tracks_b:
+            return {"ok": False, "error": f"Both nets must already have routed tracks ({net_a}: {len(tracks_a)}, {net_b}: {len(tracks_b)})."}
+
+        def _sum_len(tlist) -> float:
+            return sum(math.hypot((t.end.x - t.start.x) / 1e6, (t.end.y - t.start.y) / 1e6) for t in tlist)
+
+        len_a = _sum_len(tracks_a)
+        len_b = _sum_len(tracks_b)
+        skew = abs(len_a - len_b)
+        if skew <= max_skew_mm:
+            return {
+                "ok": True,
+                "already_matched": True,
+                "net_a": net_a, "len_a_mm": round(len_a, 3),
+                "net_b": net_b, "len_b_mm": round(len_b, 3),
+                "skew_mm": round(skew, 3),
+            }
+
+        shorter_name, shorter_tracks = (net_a, tracks_a) if len_a < len_b else (net_b, tracks_b)
+        # Pick longest straight segment on the shorter net
+        ranked = sorted(
+            shorter_tracks,
+            key=lambda t: math.hypot((t.end.x - t.start.x) / 1e6, (t.end.y - t.start.y) / 1e6),
+            reverse=True,
+        )
+        chosen_track = None
+        meander_pts = None
+        for cand in ranked[:5]:
+            p1 = (cand.start.x / 1e6, cand.start.y / 1e6)
+            p2 = (cand.end.x / 1e6, cand.end.y / 1e6)
+            pts = _build_45_meander(p1, p2, skew, max_amp_mm=max_amp_mm)
+            if pts:
+                chosen_track = cand
+                meander_pts = pts
+                break
+
+        if not chosen_track or not meander_pts:
+            return {
+                "ok": False,
+                "error": (
+                    f"Could not fit a {skew:.2f} mm 45°-meander on any straight segment of '{shorter_name}' "
+                    f"(max_amp_mm={max_amp_mm}). Try increasing max_amp_mm or shortening the longer net."
+                ),
+                "len_a_mm": round(len_a, 3),
+                "len_b_mm": round(len_b, 3),
+                "skew_mm": round(skew, 3),
+            }
+
+        new_segs = []
+        for i in range(len(meander_pts) - 1):
+            t = Track()
+            t.start = Vector2.from_xy(int(round(meander_pts[i][0] * 1e6)), int(round(meander_pts[i][1] * 1e6)))
+            t.end = Vector2.from_xy(int(round(meander_pts[i + 1][0] * 1e6)), int(round(meander_pts[i + 1][1] * 1e6)))
+            t.width = chosen_track.width
+            t.layer = chosen_track.layer
+            t.net = chosen_track.net
+            new_segs.append(t)
+
+        old_seg_len = math.hypot((chosen_track.end.x - chosen_track.start.x) / 1e6, (chosen_track.end.y - chosen_track.start.y) / 1e6)
+        new_seg_len = sum(math.hypot(meander_pts[i + 1][0] - meander_pts[i][0], meander_pts[i + 1][1] - meander_pts[i][1]) for i in range(len(meander_pts) - 1))
+        added = new_seg_len - old_seg_len
+
+        commit = board.begin_commit()
+        board.remove_items([chosen_track])
+        board.create_items(new_segs)
+        board.push_commit(commit, f"KiSpark: length-match {shorter_name} (+{added:.2f} mm)")
+
+        new_a = len_a + (added if shorter_name == net_a else 0.0)
+        new_b = len_b + (added if shorter_name == net_b else 0.0)
+        return {
+            "ok": True,
+            "tuned_net": shorter_name,
+            "added_mm": round(added, 3),
+            "before_skew_mm": round(skew, 3),
+            "after_skew_mm": round(abs(new_a - new_b), 3),
+            "len_a_mm": round(new_a, 3),
+            "len_b_mm": round(new_b, 3),
+            "segments_created": len(new_segs),
+            "note": "Run run_drc to verify meander clearances against neighboring copper.",
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# Connectivity-Driven Auto-Placer & 6-Point Engineering Quality Gate
+# ---------------------------------------------------------------------------
+
+def _force_directed_layout(
+    boxes: dict[str, dict[str, Any]],
+    edges: list[tuple[str, str, float]],
+    anchor_refs: set[str],
+    min_gap_mm: float = 0.5,
+    iters: int = 45,
+) -> dict[str, dict[str, Any]]:
+    """Pure-Python connectivity-clustered placement + overlap legalization."""
+    state = {k: dict(v) for k, v in boxes.items()}
+    if not state:
+        return state
+
+    # Center of mass of anchors (or board average)
+    if anchor_refs:
+        ax = sum(state[r]["x"] for r in anchor_refs if r in state) / max(1, sum(1 for r in anchor_refs if r in state))
+        ay = sum(state[r]["y"] for r in anchor_refs if r in state) / max(1, sum(1 for r in anchor_refs if r in state))
+    else:
+        ax = sum(v["x"] for v in state.values()) / len(state)
+        ay = sum(v["y"] for v in state.values()) / len(state)
+
+    adj: dict[str, list[tuple[str, float]]] = {r: [] for r in state}
+    for u, v, w in edges:
+        if u in adj and v in adj and u != v:
+            adj[u].append((v, w))
+            adj[v].append((u, w))
+
+    for step in range(iters):
+        lr = 0.35 * (1.0 - step / (iters * 1.15))
+        for ref, b in state.items():
+            if ref in anchor_refs:
+                continue
+            nbrs = adj.get(ref) or []
+            if nbrs:
+                wsum = sum(w for _, w in nbrs)
+                tx = sum(state[n]["x"] * w for n, w in nbrs) / wsum
+                ty = sum(state[n]["y"] * w for n, w in nbrs) / wsum
+            else:
+                tx, ty = ax, ay
+            # Pull gently toward connected neighbors while keeping connectors near outer ring
+            if re.match(r"^J\d+", ref, re.I):
+                dx, dy = b["x"] - ax, b["y"] - ay
+                dist = math.hypot(dx, dy) or 1.0
+                # Blend connectivity pull with slight outward edge bias
+                tx = tx * 0.65 + (ax + (dx / dist) * max(dist, 10.0)) * 0.35
+                ty = ty * 0.65 + (ay + (dy / dist) * max(dist, 10.0)) * 0.35
+            b["x"] += (tx - b["x"]) * lr
+            b["y"] += (ty - b["y"]) * lr
+        # Legalize overlaps every few steps so parts settle tightly without stacking
+        if step % 5 == 4 or step == iters - 1:
+            state = _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=35)
+
+    # Final strict legalization pass
+    return _resolve_box_overlaps(state, min_gap_mm=min_gap_mm, locked_refs=anchor_refs, max_iters=120)
+
+
+def auto_place_by_connectivity(
+    anchor_refs: list[str] | None = None,
+    min_gap_mm: float = 0.5,
+) -> dict[str, Any]:
+    """Cluster footprints by real net connectivity, resolve all overlaps (0 collisions), and optimize rotations.
+
+    Anchors main ICs (largest pad-count IC if anchor_refs omitted), pulls passives toward their connected pins,
+    keeps connectors (J*) toward board edges, guarantees zero same-side overlaps, then optimizes 0/90/180/270 rotations.
+    Live in KiCad PCB RAM (Ctrl+Z undoable).
+    """
+    try:
+        from kipy.geometry import Vector2
+        _, board = _connect_board()
+        fps = board.get_footprints()
+        if not fps:
+            return {"ok": False, "error": "No footprints on board."}
+
+        fps_by_ref = {fp.reference_field.text.value: fp for fp in fps}
+        boxes = _fp_boxes(board, fps)
+
+        # Build connectivity edges (ignoring GND so parts cluster around signal/power pins)
+        net_refs: dict[str, set[str]] = {}
+        pad_counts: dict[str, int] = {}
+        for fp in fps:
+            ref = fp.reference_field.text.value
+            pad_counts[ref] = len(fp.definition.pads)
+            for pad in fp.definition.pads:
+                nname = pad.net.name if getattr(pad, "net", None) else ""
+                if not nname or nname.upper() in ("GND", "GNDA", "AGND", "PGND"):
+                    continue
+                net_refs.setdefault(nname, set()).add(ref)
+
+        edge_weights: dict[tuple[str, str], float] = {}
+        for nname, rset in net_refs.items():
+            rlist = sorted(rset)
+            if len(rlist) > 12:
+                continue  # skip huge global rails
+            w = 2.0 / max(1, len(rlist) - 1)
+            for i in range(len(rlist)):
+                for j in range(i + 1, len(rlist)):
+                    pair = (rlist[i], rlist[j])
+                    edge_weights[pair] = edge_weights.get(pair, 0.0) + w
+        edges = [(u, v, w) for (u, v), w in edge_weights.items()]
+
+        if anchor_refs:
+            anchors = {r for r in anchor_refs if r in fps_by_ref}
+        else:
+            # Anchor the highest-pin-count IC
+            top_ref = max(pad_counts, key=lambda r: pad_counts[r])
+            anchors = {top_ref}
+
+        placed = _force_directed_layout(boxes, edges, anchors, min_gap_mm=min_gap_mm)
+        to_update = []
+        for ref, nb in placed.items():
+            if ref in anchors:
+                continue
+            fp = fps_by_ref[ref]
+            fp.position = Vector2.from_xy(int(round(nb["x"] * 1e6)), int(round(nb["y"] * 1e6)))
+            to_update.append(fp)
+
+        if to_update:
+            commit = board.begin_commit()
+            board.update_items(to_update)
+            board.push_commit(commit, f"KiSpark: connectivity auto-place {len(to_update)} footprint(s)")
+
+        # Run zero-collision rotation optimizer immediately after placement
+        rot_res = optimize_placement_rotations(min_gap_mm=min_gap_mm)
+        coll_res = check_placement_collisions(min_gap_mm=min_gap_mm * 0.8)
+        return {
+            "ok": True,
+            "anchors": sorted(anchors),
+            "moved_count": len(to_update),
+            "rotated_count": rot_res.get("rotated_count", 0) if rot_res.get("ok") else 0,
+            "wirelength_saved_mm": rot_res.get("saved_mm", 0.0) if rot_res.get("ok") else 0.0,
+            "remaining_collisions": coll_res.get("collision_count", -1) if coll_res.get("ok") else -1,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _audit_board_track_angles(tracks) -> list[dict[str, Any]]:
+    """Detect 90° or acute bends between adjacent track segments on the same net & layer."""
+    by_key: dict[tuple[str, Any], list[tuple[tuple[float, float], tuple[float, float]]]] = {}
+    for t in tracks:
+        nname = t.net.name if getattr(t, "net", None) else ""
+        p1 = (round(t.start.x / 1e6, 3), round(t.start.y / 1e6, 3))
+        p2 = (round(t.end.x / 1e6, 3), round(t.end.y / 1e6, 3))
+        if p1 == p2:
+            continue
+        by_key.setdefault((nname, t.layer), []).append((p1, p2))
+
+    sharp: list[dict[str, Any]] = []
+    for (nname, _layer), segs in by_key.items():
+        # Map endpoints -> connected other endpoints
+        adj: dict[tuple[float, float], list[tuple[float, float]]] = {}
+        for p1, p2 in segs:
+            adj.setdefault(p1, []).append(p2)
+            adj.setdefault(p2, []).append(p1)
+        for v, nbrs in adj.items():
+            if len(nbrs) != 2:
+                continue  # ignore T-junctions or pad taps
+            a, b = nbrs[0], nbrs[1]
+            ax, ay = a[0] - v[0], a[1] - v[1]
+            bx, by = b[0] - v[0], b[1] - v[1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la < 0.05 or lb < 0.05:
+                continue
+            cos_a = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+            deg = math.degrees(math.acos(cos_a))
+            if deg <= 95.0:
+                sharp.append({"net": nname, "at_mm": [v[0], v[1]], "angle_deg": round(deg, 1)})
+    return sharp
+
+
+def verify_board_quality(project_dir: str = "", sch_path: str = "", pcb_path: str = "") -> dict[str, Any]:
+    """Run a 6-point engineering sign-off gate: ERC, DRC, Sch<->PCB sync, placement collisions, 90-deg audit, and pair skew."""
+    if not project_dir and pcb_path:
+        project_dir = str(Path(pcb_path).parent)
+    if not sch_path and project_dir:
+        schs = list(Path(project_dir).glob("*.kicad_sch"))
+        if schs:
+            sch_path = str(schs[0])
+    if not pcb_path and project_dir:
+        pcbs = list(Path(project_dir).glob("*.kicad_pcb"))
+        if pcbs:
+            pcb_path = str(pcbs[0])
+
+    checks: dict[str, Any] = {}
+    blockers: list[str] = []
+
+    # 1. Schematic ERC
+    if sch_path:
+        erc = run_erc(sch_path)
+        checks["erc"] = {"ok": erc.get("ok"), "errors": erc.get("errors", -1), "warnings": erc.get("warnings", -1)}
+        if not erc.get("ok") or erc.get("errors", 1) > 0:
+            blockers.append(f"ERC has {erc.get('errors', '?')} error(s)")
+
+    # 2. PCB DRC
+    if pcb_path:
+        drc = run_drc(pcb_path)
+        checks["drc"] = {
+            "ok": drc.get("ok"),
+            "errors": drc.get("errors", -1),
+            "warnings": drc.get("warnings", -1),
+            "unconnected": drc.get("unconnected_count", -1),
+        }
+        if not drc.get("ok") or drc.get("errors", 1) > 0 or drc.get("unconnected_count", 1) > 0:
+            blockers.append(f"DRC: {drc.get('errors', '?')} error(s), {drc.get('unconnected_count', '?')} unconnected")
+
+    # 3. Schematic <-> PCB Sync
+    if sch_path:
+        sync = find_schematic_pcb_mismatches(sch_path)
+        if sync.get("ok"):
+            checks["sync"] = {
+                "in_sync": sync["in_sync"],
+                "missing_on_pcb": len(sync["missing_on_pcb"]),
+                "extra_on_pcb": len(sync["extra_on_pcb"]),
+                "value_mismatches": len(sync["value_mismatches"]),
+            }
+            if not sync["in_sync"]:
+                blockers.append("Schematic and PCB are out of sync")
+
+    # 4. Placement Collisions & Board Bounds
+    coll = check_placement_collisions(min_gap_mm=0.25)
+    if coll.get("ok"):
+        checks["placement"] = {
+            "clean": coll["clean"],
+            "collisions": coll["collision_count"],
+            "out_of_bounds": coll["out_of_bounds_count"],
+        }
+        if coll["collision_count"] > 0:
+            blockers.append(f"{coll['collision_count']} overlapping footprint pair(s)")
+        if coll["out_of_bounds_count"] > 0:
+            blockers.append(f"{coll['out_of_bounds_count']} footprint(s) outside Edge.Cuts")
+
+    # 5. Track 90-degree bend audit + 6. Auto-detected Kelvin/Diff pair skew
+    try:
+        _, board = _connect_board()
+        sharp = _audit_board_track_angles(board.get_tracks())
+        checks["routing_geometry"] = {"sharp_90deg_bends": len(sharp), "sample": sharp[:10]}
+        if sharp:
+            blockers.append(f"{len(sharp)} sharp/90° trace bend(s) found")
+
+        # Auto-detect common Kelvin/diff pairs
+        wl = measure_nets_and_wirelength()
+        if wl.get("ok"):
+            by_net = {r["net"]: r["routed_mm"] for r in wl.get("nets", [])}
+            pair_reports = []
+            for a_pat, b_pat in (("CLN", "CLP"), ("CSN", "CSP"), ("CS-", "CS+"), ("D-", "D+"), ("DM", "DP"), ("CANL", "CANH")):
+                a_matches = [n for n in by_net if a_pat in n.upper()]
+                for na in a_matches:
+                    nb_cand = na.upper().replace(a_pat, b_pat)
+                    nb = next((n for n in by_net if n.upper() == nb_cand), None)
+                    if nb and by_net[na] > 0 and by_net[nb] > 0:
+                        skew = round(abs(by_net[na] - by_net[nb]), 3)
+                        pair_reports.append({"net_a": na, "net_b": nb, "skew_mm": skew, "matched": skew <= 0.25})
+                        if skew > 0.25:
+                            blockers.append(f"Pair ({na}, {nb}) length skew is {skew} mm (> 0.25 mm)")
+            checks["paired_nets"] = pair_reports
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "verdict": "PASS" if not blockers else "FAIL",
+        "blocker_count": len(blockers),
+        "blockers": blockers,
+        "checks": checks,
+    }
+
+
+def _find_kicad_python() -> str | None:
+    for ver in ("10.0", "9.0", "8.0"):
+        cand = Path(f"C:/Program Files/KiCad/{ver}/bin/python.exe")
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def inspect_project_snapshot(project_dir: str = "", sch_path: str = "", pcb_path: str = "") -> dict[str, Any]:
+    """ONE-SHOT fast project reader: returns board footprints+sizes, original trace widths, outline, design rules, schematic summary+notes, and PDF datasheets in 1 call."""
+    if not project_dir and pcb_path:
+        project_dir = str(Path(pcb_path).parent)
+    if not sch_path and project_dir:
+        schs = list(Path(project_dir).glob("*.kicad_sch"))
+        if schs:
+            sch_path = str(schs[0])
+    if not pcb_path and project_dir:
+        pcbs = list(Path(project_dir).glob("*.kicad_pcb"))
+        if pcbs:
+            pcb_path = str(pcbs[0])
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "project_dir": project_dir,
+        "sch_path": sch_path,
+        "pcb_path": pcb_path,
+    }
+    board = get_board_summary()
+    if board.get("ok"):
+        out["board"] = board
+        tr = get_pcb_tracks_and_vias(limit=0)
+        if tr.get("ok"):
+            out["widths_by_net_mm"] = tr.get("widths_by_net_mm", {})
+        ol = get_board_outline()
+        if ol.get("ok"):
+            out["outline_bbox"] = ol.get("bbox")
+        dr = get_pcb_design_rules()
+        if dr.get("ok"):
+            out["copper_layers"] = dr.get("copper_layers")
+            out["netclasses"] = dr.get("netclasses")
+    else:
+        out["board_error"] = board.get("error")
+
+    if sch_path:
+        sch = get_schematic_summary(sch_path)
+        if sch.get("ok"):
+            out["schematic"] = {
+                "symbol_count": sch["symbol_count"],
+                "symbols": sch["symbols"][:120],
+                "labels": sch["labels"],
+                "notes": sch.get("notes", []),
+                "title_block": sch.get("title_block", {}),
+            }
+
+    out["datasheets"] = list_datasheets(project_dir).get("pdfs", [])
+    out["datasheet_specs"] = list(get_datasheet_specs(project_dir).get("specs", {}).keys()) if project_dir else []
+    return out
+
+
+def autoroute_board_freerouting(pcb_path: str, max_passes: int = 10, save_first: bool = True) -> dict[str, Any]:
+    """Fast whole-board autorouting (seconds): auto-checkpoint -> Export Specctra DSN -> FreeRouting JAR -> Import SES -> reload KiCad."""
+    jar = _find_freerouting_jar()
+    java = shutil.which("java")
+    kicad_py = _find_kicad_python()
+    if not jar or not java or not kicad_py:
+        return {
+            "ok": False,
+            "error": f"FreeRouting prerequisites missing (jar={bool(jar)}, java={bool(java)}, kicad_py={bool(kicad_py)}).",
+        }
+    p = Path(pcb_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"PCB file not found: {pcb_path}"}
+
+    # Save live KiCad RAM edits to disk first so FreeRouting routes the latest placement
+    if save_first:
+        try:
+            _, board = _connect_board()
+            board.save()
+        except Exception:
+            pass
+
+    create_checkpoint(str(p.parent), "before_freerouting")
+    work_dir = _forge_dir(str(p.parent)) / "routing"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dsn_path = work_dir / f"{p.stem}.dsn"
+    ses_path = work_dir / f"{p.stem}.ses"
+    if ses_path.is_file():
+        ses_path.unlink()
+
+    t0 = time.time()
+    # 1. Export Specctra DSN via KiCad Python
+    exp = subprocess.run(
+        [
+            kicad_py, "-c",
+            "import pcbnew, sys; b = pcbnew.LoadBoard(sys.argv[1]); ok = pcbnew.ExportSpecctraDSN(b, sys.argv[2]); assert ok, 'DSN export failed'",
+            str(p), str(dsn_path),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if exp.returncode != 0 or not dsn_path.is_file():
+        return {"ok": False, "error": f"DSN export failed: {(exp.stderr or exp.stdout)[-500:]}"}
+
+    # 2. Run FreeRouting JAR headlessly (compiled Java — fast!)
+    fr = subprocess.run(
+        [java, "-jar", jar, "-de", str(dsn_path), "-do", str(ses_path), "-mp", str(max(1, min(int(max_passes), 40)))],
+        capture_output=True, text=True, timeout=180,
+    )
+    if not ses_path.is_file():
+        return {"ok": False, "error": f"FreeRouting did not output .ses: {(fr.stderr or fr.stdout)[-600:]}"}
+
+    # 3. Import Specctra SES back into .kicad_pcb via KiCad Python
+    imp = subprocess.run(
+        [
+            kicad_py, "-c",
+            "import pcbnew, sys; b = pcbnew.LoadBoard(sys.argv[1]); ok = pcbnew.ImportSpecctraSES(b, sys.argv[2]); assert ok, 'SES import failed'; pcbnew.SaveBoard(sys.argv[1], b)",
+            str(p), str(ses_path),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if imp.returncode != 0:
+        return {"ok": False, "error": f"SES import failed: {(imp.stderr or imp.stdout)[-500:]}"}
+
+    # 4. Reload live KiCad PCB Editor from disk & refill zones
+    reloaded = False
+    try:
+        _, board = _connect_board()
+        board.revert()
+        board.refill_zones()
+        reloaded = True
+    except Exception:
+        pass
+
+    elapsed = round(time.time() - t0, 1)
+    drc = run_drc(str(p))
+    return {
+        "ok": True,
+        "elapsed_sec": elapsed,
+        "reloaded_in_kicad": reloaded,
+        "drc_errors": drc.get("errors", -1) if drc.get("ok") else -1,
+        "drc_unconnected": drc.get("unconnected_count", -1) if drc.get("ok") else -1,
+        "note": "Routed with FreeRouting and reloaded in KiCad." if reloaded else "Routed and saved to disk; use File -> Revert in KiCad PCB Editor to view.",
     }

@@ -227,7 +227,9 @@ async def set_context(request: Request):
 
 
 MUTATING_TOOLS = {
-    "move_footprints", "add_pcb_tracks", "add_pcb_vias", "delete_pcb_tracks_and_vias",
+    "move_footprints", "legalize_placement", "auto_place_by_connectivity",
+    "optimize_placement_rotations", "match_trace_lengths", "autoroute_board_freerouting",
+    "add_pcb_tracks", "add_pcb_vias", "delete_pcb_tracks_and_vias",
     "set_board_outline", "flip_footprints", "manage_pcb_zones", "add_pcb_text",
     "autoroute_nets", "update_symbol_property", "add_schematic_symbol",
     "add_schematic_wires", "add_schematic_labels", "rename_schematic_label",
@@ -461,6 +463,29 @@ async def api_sync_check(_request: Request):
     return JSONResponse(res)
 
 
+async def api_audit(_request: Request):
+    res = await asyncio.to_thread(
+        kt.verify_board_quality,
+        _context.get("project_dir") or "",
+        _context.get("sch_path") or "",
+        _context.get("pcb_path") or "",
+    )
+    return JSONResponse(res)
+
+
+async def api_auto_place(_request: Request):
+    res = await asyncio.to_thread(kt.auto_place_by_connectivity)
+    return JSONResponse(res)
+
+
+async def api_fast_route(_request: Request):
+    pcb = _context.get("pcb_path")
+    if not pcb:
+        return JSONResponse({"ok": False, "error": "No PCB open. Open a .kicad_pcb first."})
+    res = await asyncio.to_thread(kt.autoroute_board_freerouting, pcb, 10)
+    return JSONResponse(res)
+
+
 async def api_checkpoints(_request: Request):
     proj = _context.get("project_dir")
     if not proj:
@@ -485,12 +510,9 @@ async def api_rollback(request: Request):
 
 
 async def api_datasheets(_request: Request):
-    proj = _context.get("project_dir")
-    if not proj:
-        return JSONResponse({"ok": True, "specs": {}, "pdfs": []})
-    ds_dir = Path(proj) / "datasheets"
-    pdfs = [str(p) for p in sorted(ds_dir.glob("*.pdf"))] if ds_dir.is_dir() else []
-    specs = kt.get_datasheet_specs(proj).get("specs", {})
+    proj = _context.get("project_dir") or ""
+    pdfs = [p["path"] for p in kt.list_datasheets(proj).get("pdfs", [])]
+    specs = kt.get_datasheet_specs(proj).get("specs", {}) if proj else {}
     return JSONResponse({"ok": True, "specs": specs, "pdfs": pdfs})
 
 
@@ -565,6 +587,9 @@ routes = [
     Route("/api/render", api_render_quick, methods=["POST"]),
     Route("/api/renders/{fname}", api_get_render, methods=["GET"]),
     Route("/api/sync-check", api_sync_check, methods=["POST"]),
+    Route("/api/audit", api_audit, methods=["POST"]),
+    Route("/api/auto-place", api_auto_place, methods=["POST"]),
+    Route("/api/fast-route", api_fast_route, methods=["POST"]),
     Route("/api/checkpoints", api_checkpoints, methods=["GET"]),
     Route("/api/checkpoints", api_create_checkpoint, methods=["POST"]),
     Route("/api/rollback", api_rollback, methods=["POST"]),

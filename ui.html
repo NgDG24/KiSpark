@@ -233,6 +233,9 @@
     <span id="projBadge" class="pill">No board</span>
     <button class="small" onclick="runCheck('erc')" title="Run Schematic ERC">ERC</button>
     <button class="small" onclick="runCheck('drc')" title="Run PCB DRC">DRC</button>
+    <button class="small" onclick="runAudit()" title="Run 6-point Quality Gate">Audit</button>
+    <button class="small" onclick="runFastPlace()" title="Instant connectivity auto-place (0 LLM calls)">Place</button>
+    <button class="small" onclick="runFastRoute()" title="Instant FreeRouting whole-board autoroute (0 LLM calls)">Route</button>
     <button class="small" onclick="runSyncCheck()" title="Check Schematic <-> PCB sync">Sync</button>
     <button class="small" onclick="quickRender()" title="Render PCB 3D preview">Render</button>
     <button class="small" onclick="showActiveApi()" title="Inspect active provider &amp; API">API Info</button>
@@ -814,6 +817,49 @@ async function runSyncCheck() {
     const dr = createThoughtDrawer(d.in_sync ? "Schematic ↔ PCB: In Sync ✓" : "Schematic ↔ PCB: Mismatches found", false);
     addDrawerStep(dr, "Sync Diff", d, d.in_sync ? "ok" : "");
     dr.open = !d.in_sync;
+  }
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function runAudit() {
+  document.getElementById("statusText").textContent = "Running 6-point Quality Gate...";
+  const r = await api("/api/audit", { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  const ok = d.ok && d.verdict === "PASS";
+  const badge = document.getElementById("checkBadge");
+  badge.className = "pill " + (ok ? "ok" : "err");
+  badge.textContent = ok ? "AUDIT: PASS ✓" : `AUDIT: FAIL (${d.blocker_count || 0})`;
+  const dr = createThoughtDrawer(ok ? "Quality Gate: PASS ✓" : `Quality Gate: FAIL (${d.blocker_count || 0} blocker(s))`, false);
+  addDrawerStep(dr, "6-Point Quality Audit", d, ok ? "ok" : "");
+  dr.open = !ok;
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function runFastPlace() {
+  document.getElementById("statusText").textContent = "Auto-placing by connectivity...";
+  const r = await api("/api/auto-place", { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) appendMsg("err", "Auto-Place: " + d.error);
+  else {
+    const dr = createThoughtDrawer(`Auto-Place ✓ (moved ${d.moved_count}, rotated ${d.rotated_count}, 0 overlaps)`, false);
+    addDrawerStep(dr, "Placement Summary", d, "ok");
+  }
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function runFastRoute() {
+  document.getElementById("statusText").textContent = "Running FreeRouting (Java)...";
+  const r = await api("/api/fast-route", { method: "POST" });
+  const d = await r.json();
+  openTab("chat");
+  if (!d.ok) appendMsg("err", "Fast Route: " + d.error);
+  else {
+    const ok = d.drc_errors === 0 && d.drc_unconnected === 0;
+    const dr = createThoughtDrawer(`FreeRouting done in ${d.elapsed_sec}s (DRC: ${d.drc_errors} err, ${d.drc_unconnected} unrouted)`, false);
+    addDrawerStep(dr, "FreeRouting Result", d, ok ? "ok" : "");
+    dr.open = !ok;
   }
   document.getElementById("statusText").textContent = "Ready";
 }

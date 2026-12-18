@@ -37,6 +37,12 @@ def extract_datasheet(pdf_path: str, query: str = "", max_chars: int = 12000) ->
 
 
 @mcp.tool()
+def list_datasheets(project_dir: str = "") -> dict[str, Any]:
+    """List all uploaded/available PDF datasheets in the project and ~/.kispark/datasheets/."""
+    return kt.list_datasheets(project_dir)
+
+
+@mcp.tool()
 def get_datasheet_specs(project_dir: str) -> dict[str, Any]:
     """Read saved datasheet constraints (pinouts, rails, decoupling caps, keepouts) for this project."""
     return kt.get_datasheet_specs(project_dir)
@@ -142,9 +148,28 @@ def get_pcb_pads_and_nets(refs: list[str] | None = None, net_name: str = "") -> 
 
 
 @mcp.tool()
-def move_footprints(moves: list[dict[str, Any]]) -> dict[str, Any]:
-    """Move/rotate footprints live in KiCad PCB Editor RAM (Ctrl+Z undoable). moves=[{ref, x_mm, y_mm, rot_deg}]."""
-    return kt.move_footprints(moves)
+def move_footprints(
+    moves: list[dict[str, Any]],
+    allow_overlap: bool = False,
+    min_gap_mm: float = 0.3,
+) -> dict[str, Any]:
+    """Move/rotate footprints live in KiCad PCB Editor RAM (Ctrl+Z undoable) with hard collision guard.
+
+    Refuses overlapping same-side moves unless allow_overlap=True.
+    """
+    return kt.move_footprints(moves, allow_overlap=allow_overlap, min_gap_mm=min_gap_mm)
+
+
+@mcp.tool()
+def check_placement_collisions(min_gap_mm: float = 0.25) -> dict[str, Any]:
+    """Audit live PCB for overlapping same-side footprints and components outside Edge.Cuts."""
+    return kt.check_placement_collisions(min_gap_mm=min_gap_mm)
+
+
+@mcp.tool()
+def legalize_placement(min_gap_mm: float = 0.4, locked_refs: list[str] | None = None) -> dict[str, Any]:
+    """Automatically push overlapping same-side footprints apart until zero overlaps remain (Ctrl+Z undoable)."""
+    return kt.legalize_placement(min_gap_mm=min_gap_mm, locked_refs=locked_refs)
 
 
 @mcp.tool()
@@ -302,6 +327,53 @@ def autoroute_nets(
 def run_freerouting(dsn_path: str, max_passes: int = 10) -> dict[str, Any]:
     """Run installed FreeRouting JAR headlessly on a Specctra .dsn file to generate .ses."""
     return kt.run_freerouting(dsn_path, max_passes=max_passes)
+
+
+@mcp.tool()
+def measure_nets_and_wirelength(net_names: list[str] | None = None) -> dict[str, Any]:
+    """Measure exact routed copper length (mm), ideal MST ratsnest length, detour ratio, and pair skew."""
+    return kt.measure_nets_and_wirelength(net_names=net_names)
+
+
+@mcp.tool()
+def optimize_placement_rotations(refs: list[str] | None = None, min_gap_mm: float = 0.3) -> dict[str, Any]:
+    """Rotate footprints (0/90/180/270 deg) to minimize total ratsnest wirelength without collisions (Ctrl+Z undoable)."""
+    return kt.optimize_placement_rotations(refs=refs, min_gap_mm=min_gap_mm)
+
+
+@mcp.tool()
+def match_trace_lengths(
+    net_a: str,
+    net_b: str,
+    max_skew_mm: float = 0.25,
+    max_amp_mm: float = 0.8,
+) -> dict[str, Any]:
+    """Equalize routed copper length of two paired nets (e.g. Kelvin shunt CLN/CLP or diff pair) using 45-deg meanders."""
+    return kt.match_trace_lengths(net_a, net_b, max_skew_mm=max_skew_mm, max_amp_mm=max_amp_mm)
+
+
+@mcp.tool()
+def auto_place_by_connectivity(anchor_refs: list[str] | None = None, min_gap_mm: float = 0.5) -> dict[str, Any]:
+    """Cluster footprints by net connectivity, resolve all overlaps (0 collisions), and optimize rotations (Ctrl+Z undoable)."""
+    return kt.auto_place_by_connectivity(anchor_refs=anchor_refs, min_gap_mm=min_gap_mm)
+
+
+@mcp.tool()
+def verify_board_quality(project_dir: str = "", sch_path: str = "", pcb_path: str = "") -> dict[str, Any]:
+    """Run 6-point engineering sign-off gate: ERC, DRC, Sch<->PCB sync, placement collisions, 90-deg audit, and pair skew."""
+    return kt.verify_board_quality(project_dir=project_dir, sch_path=sch_path, pcb_path=pcb_path)
+
+
+@mcp.tool()
+def inspect_project_snapshot(project_dir: str = "", sch_path: str = "", pcb_path: str = "") -> dict[str, Any]:
+    """ONE-SHOT fast reader: returns board footprints+sizes, trace widths, outline, rules, schematic+notes, and PDFs in 1 call."""
+    return kt.inspect_project_snapshot(project_dir=project_dir, sch_path=sch_path, pcb_path=pcb_path)
+
+
+@mcp.tool()
+def autoroute_board_freerouting(pcb_path: str, max_passes: int = 10) -> dict[str, Any]:
+    """Fast whole-board autorouting in seconds via compiled FreeRouting JAR (auto-checkpoint, DSN->SES, reload KiCad, DRC)."""
+    return kt.autoroute_board_freerouting(pcb_path, max_passes=max_passes)
 
 
 if __name__ == "__main__":

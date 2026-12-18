@@ -160,24 +160,40 @@ def discover_openai_models(base_url: str, api_key: str) -> list[dict[str, str]]:
         return []
 
 
+def _load_routing_rules(project_dir: str = "") -> str:
+    candidates = []
+    if project_dir:
+        candidates.append(Path(project_dir) / "ROUTING_RULES.md")
+    candidates.append(BASE_DIR / "ROUTING_RULES.md")
+    for p in candidates:
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8").strip()
+            except Exception:
+                pass
+    return ""
+
+
 def build_system_prompt(context: dict[str, Any]) -> str:
     proj = context.get("project_dir") or "(no project open)"
     pcb = context.get("pcb_path") or "(none)"
     sch = context.get("sch_path") or "(none)"
+    pdfs = kt.list_datasheets(context.get("project_dir") or "").get("pdfs") or []
+    ds_line = ", ".join(p["path"] for p in pdfs) if pdfs else "(none uploaded yet)"
+    rules = _load_routing_rules(context.get("project_dir") or "")
+    rules_block = f"\n\n{rules}\n" if rules else ""
     return (
         "You are KiSpark, a careful, datasheet-driven hardware engineering assistant for KiCad 10.\n"
         f"Active project_dir: {proj}\n"
         f"Active schematic: {sch}\n"
-        f"Active PCB: {pcb}\n\n"
-        "MANDATORY RULES:\n"
-        "1. Save quota: ALWAYS use the `kispark` MCP tools (`get_schematic_summary`, `get_board_summary`, "
-        "`extract_datasheet`, `search_kicad_libraries`, `run_erc`, `run_drc`) instead of reading raw .kicad_pcb/.kicad_sch files.\n"
-        "2. Safety first: Call `create_checkpoint` before modifying schematic/PCB files.\n"
-        "3. Datasheet compliance: Whenever designing or checking a circuit around an IC, check `get_datasheet_specs` "
-        "or extract from attached PDFs (`extract_datasheet`) and verify pinout, voltage rails, decoupling caps, and boot/strap pins.\n"
-        "4. Show progress clearly: Call `highlight_items` when working on specific PCB components, explain each step briefly, "
-        "and run `run_erc` / `run_drc` after edits.\n"
-        "5. Never fabricate pin numbers or electrical specs — if a datasheet is missing, ask the user to attach it or confirm."
+        f"Active PCB: {pcb}\n"
+        f"Available PDF datasheets: {ds_line}\n\n"
+        "MANDATORY WORKFLOW (FAST & SAFE):\n"
+        "1. Read in 1 shot: ALWAYS start with a SINGLE call to `inspect_project_snapshot` instead of calling 5-6 separate read tools.\n"
+        "2. Route fast: Use `autoroute_board_freerouting` for whole-board routing (finishes in seconds); only use `autoroute_nets` or `add_pcb_tracks` for 1-3 critical nets (Kelvin shunt / hot loops).\n"
+        "3. Safety & datasheets: Call `create_checkpoint` before edits; extract attached PDFs (`extract_datasheet`) and never fabricate pinouts.\n"
+        "4. Sign-off: Run `verify_board_quality` before finishing."
+        f"{rules_block}"
     )
 
 
@@ -447,6 +463,17 @@ DIRECT_TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "list_datasheets",
+            "description": "List all uploaded/available PDF datasheets in the project and ~/.kispark/datasheets/.",
+            "parameters": {
+                "type": "object",
+                "properties": {"project_dir": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_datasheet_specs",
             "description": "Get saved datasheet constraints for the project.",
             "parameters": {"type": "object", "properties": {"project_dir": {"type": "string"}}, "required": ["project_dir"]},
@@ -501,11 +528,40 @@ DIRECT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "move_footprints",
-            "description": "Move/rotate footprints live in KiCad PCB Editor RAM.",
+            "description": "Move/rotate footprints live in KiCad PCB RAM with hard collision guard (refuses overlapping moves).",
             "parameters": {
                 "type": "object",
-                "properties": {"moves": {"type": "array", "items": {"type": "object"}}},
+                "properties": {
+                    "moves": {"type": "array", "items": {"type": "object"}},
+                    "allow_overlap": {"type": "boolean"},
+                    "min_gap_mm": {"type": "number"},
+                },
                 "required": ["moves"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_placement_collisions",
+            "description": "Audit live PCB for overlapping same-side footprints and components outside Edge.Cuts.",
+            "parameters": {
+                "type": "object",
+                "properties": {"min_gap_mm": {"type": "number"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "legalize_placement",
+            "description": "Automatically push overlapping same-side footprints apart until zero overlaps remain (Ctrl+Z undoable).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "min_gap_mm": {"type": "number"},
+                    "locked_refs": {"type": "array", "items": {"type": "string"}},
+                },
             },
         },
     },
@@ -903,17 +959,125 @@ DIRECT_TOOLS_SCHEMA = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "measure_nets_and_wirelength",
+            "description": "Measure exact routed copper length (mm), ideal MST ratsnest length, detour ratio, and pair skew.",
+            "parameters": {
+                "type": "object",
+                "properties": {"net_names": {"type": "array", "items": {"type": "string"}}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "optimize_placement_rotations",
+            "description": "Rotate footprints (0/90/180/270 deg) to minimize total ratsnest wirelength without collisions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "refs": {"type": "array", "items": {"type": "string"}},
+                    "min_gap_mm": {"type": "number"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "match_trace_lengths",
+            "description": "Equalize routed copper length of two paired nets (Kelvin shunt CLN/CLP, CSP/CSN, diff pair) using 45-deg meanders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "net_a": {"type": "string"},
+                    "net_b": {"type": "string"},
+                    "max_skew_mm": {"type": "number"},
+                    "max_amp_mm": {"type": "number"},
+                },
+                "required": ["net_a", "net_b"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "auto_place_by_connectivity",
+            "description": "Cluster footprints by net connectivity, resolve all overlaps (0 collisions), and optimize rotations.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "anchor_refs": {"type": "array", "items": {"type": "string"}},
+                    "min_gap_mm": {"type": "number"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_board_quality",
+            "description": "Run 6-point engineering sign-off gate (ERC, DRC, sync, collisions, 90-deg bends, Kelvin/diff pair skew).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "sch_path": {"type": "string"},
+                    "pcb_path": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_project_snapshot",
+            "description": "ONE-SHOT fast reader: returns board footprints+sizes, original trace widths, outline, design rules, schematic+notes, and PDFs in 1 call.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {"type": "string"},
+                    "sch_path": {"type": "string"},
+                    "pcb_path": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "autoroute_board_freerouting",
+            "description": "Fast whole-board autorouting in seconds via compiled FreeRouting JAR (auto-checkpoint, DSN->SES, reload KiCad, DRC).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pcb_path": {"type": "string"},
+                    "max_passes": {"type": "integer"},
+                },
+                "required": ["pcb_path"],
+            },
+        },
+    },
 ]
 
 _TOOL_DISPATCH = {
     "get_board_summary": lambda a: kt.get_board_summary(),
     "get_schematic_summary": lambda a: kt.get_schematic_summary(a["sch_path"]),
     "extract_datasheet": lambda a: kt.extract_datasheet(a["pdf_path"], a.get("query", "")),
+    "list_datasheets": lambda a: kt.list_datasheets(a.get("project_dir", "")),
     "get_datasheet_specs": lambda a: kt.get_datasheet_specs(a["project_dir"]),
     "save_datasheet_spec": lambda a: kt.save_datasheet_spec(a["project_dir"], a["part_name"], a["spec"]),
     "create_checkpoint": lambda a: kt.create_checkpoint(a["project_dir"], a.get("label", "ai_edit")),
     "update_symbol_property": lambda a: kt.update_symbol_property(a["sch_path"], a["reference"], a["property_name"], a["new_value"]),
-    "move_footprints": lambda a: kt.move_footprints(a["moves"]),
+    "move_footprints": lambda a: kt.move_footprints(
+        a["moves"], allow_overlap=a.get("allow_overlap", False), min_gap_mm=a.get("min_gap_mm", 0.3),
+    ),
+    "check_placement_collisions": lambda a: kt.check_placement_collisions(min_gap_mm=a.get("min_gap_mm", 0.25)),
+    "legalize_placement": lambda a: kt.legalize_placement(
+        min_gap_mm=a.get("min_gap_mm", 0.4), locked_refs=a.get("locked_refs"),
+    ),
     "highlight_items": lambda a: kt.highlight_items(a["refs"]),
     "run_erc": lambda a: kt.run_erc(a["sch_path"]),
     "run_drc": lambda a: kt.run_drc(a["pcb_path"]),
@@ -976,6 +1140,25 @@ _TOOL_DISPATCH = {
         allow_bcu=a.get("allow_bcu", True),
     ),
     "run_freerouting": lambda a: kt.run_freerouting(a["dsn_path"], max_passes=a.get("max_passes", 10)),
+    "measure_nets_and_wirelength": lambda a: kt.measure_nets_and_wirelength(net_names=a.get("net_names")),
+    "optimize_placement_rotations": lambda a: kt.optimize_placement_rotations(
+        refs=a.get("refs"), min_gap_mm=a.get("min_gap_mm", 0.3),
+    ),
+    "match_trace_lengths": lambda a: kt.match_trace_lengths(
+        a["net_a"], a["net_b"], max_skew_mm=a.get("max_skew_mm", 0.25), max_amp_mm=a.get("max_amp_mm", 0.8),
+    ),
+    "auto_place_by_connectivity": lambda a: kt.auto_place_by_connectivity(
+        anchor_refs=a.get("anchor_refs"), min_gap_mm=a.get("min_gap_mm", 0.5),
+    ),
+    "verify_board_quality": lambda a: kt.verify_board_quality(
+        project_dir=a.get("project_dir", ""), sch_path=a.get("sch_path", ""), pcb_path=a.get("pcb_path", ""),
+    ),
+    "inspect_project_snapshot": lambda a: kt.inspect_project_snapshot(
+        project_dir=a.get("project_dir", ""), sch_path=a.get("sch_path", ""), pcb_path=a.get("pcb_path", ""),
+    ),
+    "autoroute_board_freerouting": lambda a: kt.autoroute_board_freerouting(
+        a["pcb_path"], max_passes=a.get("max_passes", 10),
+    ),
 }
 
 

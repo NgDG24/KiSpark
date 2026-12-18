@@ -22,7 +22,10 @@ def test_checkpoints_and_datasheets():
         p = Path(td)
         sch = p / "demo.kicad_sch"
         sch.write_text(
-            '(kicad_sch (symbol (lib_id "Device:R") (property "Reference" "R1") (property "Value" "10k") (property "Footprint" "Resistor_SMD:R_0603")))',
+            '(kicad_sch (title_block (title "LTC4366") (rev "REV 1")) '
+            '(text "1. Power\\n- Solar 20V" (at 50.0 70.0 0)) '
+            '(text_box "Box note" (at 10.0 20.0 0)) '
+            '(symbol (lib_id "Device:R") (property "Reference" "R1") (property "Value" "10k") (property "Footprint" "Resistor_SMD:R_0603")))',
             encoding="utf-8",
         )
         # Summary
@@ -30,6 +33,8 @@ def test_checkpoints_and_datasheets():
         assert summ["ok"] and summ["symbol_count"] == 1
         assert summ["symbols"][0]["ref"] == "R1"
         assert summ["symbols"][0]["value"] == "10k"
+        assert len(summ["notes"]) == 2 and "Solar 20V" in summ["notes"][0]["text"]
+        assert summ["title_block"]["title"] == "LTC4366"
 
         # Update property + auto-checkpoint + rollback
         upd = kt.update_symbol_property(str(sch), "R1", "Value", "4.7k")
